@@ -1,9 +1,9 @@
 /**
- * Persistent session storage for React Native.
+ * Persistent session storage for React Native + Web PWA.
  *
- * Uses `expo-secure-store` on native devices, with an in-memory fallback so
- * the app still works on web / simulators where SecureStore is unavailable.
- * No `localStorage` / `window` access — safe for all RN targets.
+ * Uses `expo-secure-store` on native devices, `localStorage` on web/PWA so
+ * refreshes and reopened Home Screen apps stay logged in, and an in-memory
+ * fallback when neither is available (e.g. private browsing / tests).
  */
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
@@ -17,8 +17,11 @@ const PUSH_KEY = 'hepziba.push.token';
 const memoryFallback = new Map<string, string>();
 
 function secureStoreAvailable(): boolean {
-  // SecureStore is unavailable on web; guard everything behind try/catch too.
   return Platform.OS !== 'web';
+}
+
+function webStorageAvailable(): boolean {
+  return Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
 }
 
 async function storeSet(key: string, value: string): Promise<void> {
@@ -30,6 +33,13 @@ async function storeSet(key: string, value: string): Promise<void> {
       // Fall through to memory (e.g. no hardware keystore in simulator).
     }
   }
+  if (webStorageAvailable()) {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {
+      // Private mode / quota exceeded; memory fallback still holds the value.
+    }
+  }
   memoryFallback.set(key, value);
 }
 
@@ -37,6 +47,14 @@ async function storeGet(key: string): Promise<string | null> {
   if (secureStoreAvailable()) {
     try {
       const value = await SecureStore.getItemAsync(key);
+      if (value !== null) return value;
+    } catch {
+      // Fall through to memory.
+    }
+  }
+  if (webStorageAvailable()) {
+    try {
+      const value = window.localStorage.getItem(key);
       if (value !== null) return value;
     } catch {
       // Fall through to memory.
@@ -52,6 +70,13 @@ async function storeDelete(key: string): Promise<void> {
       await SecureStore.deleteItemAsync(key);
     } catch {
       // Best effort — memory copy is already cleared.
+    }
+  }
+  if (webStorageAvailable()) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // Best effort.
     }
   }
 }

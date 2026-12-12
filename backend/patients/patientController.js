@@ -1,16 +1,26 @@
 const pool = require('../db');
 const { maskPatientContact, maskPatientContacts, shouldRevealContact } = require('../utils/pii');
 
-// Register/update this patient's Expo push token for visit notifications.
+// Return the VAPID public key for Web Push (PWA) subscriptions.
+exports.getPushPublicKey = async (_req, res) => {
+  try {
+    const { getVapidPublicKey } = require('../utils/push');
+    const publicKey = await getVapidPublicKey();
+    return res.json({ publicKey });
+  } catch (e) {
+    console.error('Failed to get VAPID public key:', e.message);
+    return res.status(500).json({ error: 'Web push is not configured' });
+  }
+};
+
+// Register/update this patient's Expo or Web Push token for visit notifications.
 exports.savePushToken = async (req, res) => {
-  const token = req.body && req.body.token !== undefined && req.body.token !== null
-    ? String(req.body.token).trim()
+  const { isPushToken, canonicalizePushToken } = require('../utils/push');
+  const rawInput = req.body && (req.body.token ?? req.body.subscription);
+  const token = rawInput !== undefined && rawInput !== null
+    ? canonicalizePushToken(rawInput)
     : '';
-  const isExpoToken =
-    /^ExponentPushToken\[[^\]]+\]$/.test(token) ||
-    /^ExpoPushToken\[[^\]]+\]$/.test(token) ||
-    /^[a-z\d]{8}-[a-z\d]{4}-[a-z\d]{4}-[a-z\d]{4}-[a-z\d]{12}$/i.test(token);
-  if (!token || !isExpoToken) {
+  if (!token || !isPushToken(token)) {
     return res.status(400).json({ error: 'Invalid push token' });
   }
   const platform = req.body && typeof req.body.platform === 'string'
@@ -61,8 +71,10 @@ exports.savePushToken = async (req, res) => {
 // Only the caller's own rows can be touched; other users' tokens are never
 // deleted or reassigned. Rows are kept (is_active = FALSE) for auditability.
 exports.removePushToken = async (req, res) => {
-  const raw = req.body && req.body.token !== undefined && req.body.token !== null
-    ? String(req.body.token).trim()
+  const { canonicalizePushToken } = require('../utils/push');
+  const rawInput = req.body && (req.body.token ?? req.body.subscription);
+  const raw = rawInput !== undefined && rawInput !== null
+    ? canonicalizePushToken(rawInput)
     : '';
   try {
     const q = raw

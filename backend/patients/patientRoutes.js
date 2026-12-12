@@ -6,7 +6,10 @@ const roleAuth = require('../middleware/roleAuth');
 const { body } = require('express-validator');
 const validate = require('../middleware/validate');
 
-// All endpoints here require a valid JWT
+// Public VAPID key for Web Push PWA subscriptions
+router.get('/push-public-key', ctrl.getPushPublicKey);
+
+// All endpoints below require a valid JWT
 router.get('/me', roleAuth('patient'), ctrl.getMe);
 // Push tokens belong to the authenticated account, whatever its role:
 // patients, doctors and admins all receive policy notifications.

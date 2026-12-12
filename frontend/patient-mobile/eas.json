@@ -11,6 +11,17 @@
     "preview": {
       "distribution": "internal"
     },
+    "simulator": {
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://hepziba-backend.vercel.app",
+        "EXPO_PUBLIC_CLOUDINARY_URL": "https://api.cloudinary.com/v1_1/spcl5z0z/image/upload",
+        "EXPO_PUBLIC_CLOUDINARY_UPLOAD_PRESET": "Clinic"
+      },
+      "ios": {
+        "simulator": true
+      }
+    },
     "production": {
       "autoIncrement": true
     }

@@ -66,7 +66,7 @@ export default function App() {
       const pushToken = await loadPushToken().catch(() => null);
       // Best-effort push deactivation via direct fetch (never apiRequest, which
       // would attempt refresh / onUnauthorized on an expired JWT).
-      if (stale?.token && Platform.OS !== 'web') {
+      if (stale?.token) {
         try {
           await fetch(`${API_BASE_URL}/patients/push-token`, {
             method: 'DELETE',
@@ -78,6 +78,15 @@ export default function App() {
           });
         } catch {
           // /auth/logout below also deactivates pushToken using refreshToken.
+        }
+        if (Platform.OS === 'web' && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+          try {
+            const reg = await navigator.serviceWorker.getRegistration('/');
+            const sub = await reg?.pushManager?.getSubscription();
+            await sub?.unsubscribe();
+          } catch {
+            // ignore
+          }
         }
         await clearPushToken().catch(() => {});
       }

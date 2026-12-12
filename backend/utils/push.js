@@ -1,5 +1,17 @@
-// Expo push notifications (best-effort: failures never break the API call).
+// Expo + Web Push notifications (best-effort: failures never break the API call).
 const pool = require('../db');
+
+let _webpush = null;
+async function getWebPush() {
+  if (!_webpush) {
+    const mod = await import('web-push');
+    _webpush = mod.default || mod;
+  }
+  return _webpush;
+}
+function setWebPush(mock) {
+  _webpush = mock;
+}
 
 function isExpoPushToken(token) {
   if (typeof token !== 'string') return false;
@@ -8,6 +20,86 @@ function isExpoPushToken(token) {
     /^ExpoPushToken\[[^\]]+\]$/.test(token) ||
     /^[a-z\d]{8}-[a-z\d]{4}-[a-z\d]{4}-[a-z\d]{4}-[a-z\d]{12}$/i.test(token)
   );
+}
+
+function parseWebPushSubscription(token) {
+  let obj = token;
+  if (typeof token === 'string') {
+    const trimmed = token.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const endpoint = typeof obj.endpoint === 'string' ? obj.endpoint.trim() : '';
+  const p256dh = obj.keys && typeof obj.keys.p256dh === 'string' ? obj.keys.p256dh.trim() : '';
+  const auth = obj.keys && typeof obj.keys.auth === 'string' ? obj.keys.auth.trim() : '';
+  if (!/^https:\/\/.+/.test(endpoint) || !p256dh || !auth) return null;
+  return { endpoint, keys: { p256dh, auth } };
+}
+
+function canonicalizePushToken(input) {
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    const sub = parseWebPushSubscription(trimmed);
+    return sub ? JSON.stringify(sub) : trimmed;
+  }
+  const sub = parseWebPushSubscription(input);
+  return sub ? JSON.stringify(sub) : '';
+}
+
+function isWebPushToken(token) {
+  return Boolean(parseWebPushSubscription(token));
+}
+
+function isPushToken(token) {
+  return isExpoPushToken(token) || isWebPushToken(token);
+}
+
+let cachedVapid = null;
+async function getVapidKeys() {
+  const envPub = (process.env.VAPID_PUBLIC_KEY || '').trim();
+  const envPriv = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  const subject = (process.env.VAPID_SUBJECT || 'mailto:hepzibachestclinic@gmail.com').trim();
+  if (envPub && envPriv) {
+    return { publicKey: envPub, privateKey: envPriv, subject };
+  }
+  if (cachedVapid) return cachedVapid;
+
+  const existing = await pool.query(`SELECT value FROM clinic_settings WHERE key = 'webPushVapid'`);
+  if (existing.rows[0]?.value?.publicKey && existing.rows[0]?.value?.privateKey) {
+    cachedVapid = {
+      publicKey: String(existing.rows[0].value.publicKey),
+      privateKey: String(existing.rows[0].value.privateKey),
+      subject,
+    };
+    return cachedVapid;
+  }
+
+  const webpush = await getWebPush();
+  const generated = webpush.generateVAPIDKeys();
+  await pool.query(
+    `INSERT INTO clinic_settings (key, value, updated_at)
+     VALUES ('webPushVapid', $1, NOW())
+     ON CONFLICT (key) DO NOTHING`,
+    [JSON.stringify(generated)]
+  );
+  const finalQ = await pool.query(`SELECT value FROM clinic_settings WHERE key = 'webPushVapid'`);
+  const val = finalQ.rows[0]?.value || generated;
+  cachedVapid = {
+    publicKey: String(val.publicKey),
+    privateKey: String(val.privateKey),
+    subject,
+  };
+  return cachedVapid;
+}
+
+async function getVapidPublicKey() {
+  const { publicKey } = await getVapidKeys();
+  return publicKey;
 }
 
 // Device tokens belong to a user account, not to a patient record.
@@ -44,54 +136,119 @@ async function tokensForUser(userId) {
 }
 
 async function sendPush(tokens, title, body, data = {}) {
-  const tokenList = (Array.isArray(tokens) ? tokens : [tokens]).filter(isExpoPushToken);
-  if (!tokenList.length) {
+  const rawList = Array.isArray(tokens) ? tokens : [tokens];
+  const expoTokens = [];
+  const webSubs = [];
+
+  for (const t of rawList) {
+    if (isExpoPushToken(t)) {
+      expoTokens.push(t);
+    } else {
+      const sub = parseWebPushSubscription(t);
+      if (sub) {
+        webSubs.push({ raw: typeof t === 'string' ? t : JSON.stringify(sub), sub });
+      }
+    }
+  }
+
+  if (!expoTokens.length && !webSubs.length) {
     console.log('push: no valid tokens to send to');
     return { ok: false, error: 'No valid tokens provided', tokens: [] };
   }
-  const messages = tokenList.map((to) => ({
-    to,
-    sound: 'default',
-    title,
-    body,
-    channelId: 'default',
-    priority: 'high',
-    data,
-    _displayInForeground: true,
-  }));
-  try {
-    const res = await fetch('https://exp.host/--/api/v2/push/send', {
-      method: 'POST',
-      headers: {
-        'Accept': 'application/json',
-        'Accept-Encoding': 'gzip, deflate',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(messages),
-    });
-    const text = await res.text();
-    let payload = null;
-    try { payload = JSON.parse(text); } catch (_) {}
-    if (!res.ok) {
-      console.error('push send failed:', res.status, text);
-    } else {
-      console.log('push send ok:', text);
-      if (payload && Array.isArray(payload.data)) {
-        payload.data.forEach((ticket, idx) => {
-          if (ticket.status === 'error') {
-            console.error('push ticket error:', ticket.message, ticket.details);
-            if (ticket.details && ticket.details.error === 'DeviceNotRegistered') {
-              pool.query('DELETE FROM patient_push_tokens WHERE token=$1', [tokenList[idx]]).catch(() => {});
+
+  let expoResult = null;
+  if (expoTokens.length) {
+    const messages = expoTokens.map((to) => ({
+      to,
+      sound: 'default',
+      title,
+      body,
+      channelId: 'default',
+      priority: 'high',
+      data,
+      _displayInForeground: true,
+    }));
+    try {
+      const res = await fetch('https://exp.host/--/api/v2/push/send', {
+        method: 'POST',
+        headers: {
+          'Accept': 'application/json',
+          'Accept-Encoding': 'gzip, deflate',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(messages),
+      });
+      const text = await res.text();
+      let payload = null;
+      try { payload = JSON.parse(text); } catch (_) {}
+      if (!res.ok) {
+        console.error('push send failed:', res.status, text);
+      } else {
+        console.log('push send ok:', text);
+        if (payload && Array.isArray(payload.data)) {
+          payload.data.forEach((ticket, idx) => {
+            if (ticket.status === 'error') {
+              console.error('push ticket error:', ticket.message, ticket.details);
+              if (ticket.details && ticket.details.error === 'DeviceNotRegistered') {
+                pool.query('DELETE FROM patient_push_tokens WHERE token=$1', [expoTokens[idx]]).catch(() => {});
+              }
             }
-          }
-        });
+          });
+        }
       }
+      expoResult = { ok: res.ok, status: res.status, raw: text, payload };
+    } catch (e) {
+      console.error('push send error:', e.message);
+      expoResult = { ok: false, error: e.message };
     }
-    return { ok: res.ok, status: res.status, raw: text, payload };
-  } catch (e) {
-    console.error('push send error:', e.message);
-    return { ok: false, error: e.message };
   }
+
+  let webResult = null;
+  if (webSubs.length) {
+    try {
+      const webpush = await getWebPush();
+      const vapid = await getVapidKeys();
+      const webPayload = JSON.stringify({
+        title,
+        body,
+        data,
+        tag: data && data.appointmentId ? `appt-${data.appointmentId}` : 'hepziba-clinic',
+      });
+      const settled = await Promise.allSettled(
+        webSubs.map(async ({ raw, sub }) => {
+          try {
+            await webpush.sendNotification(sub, webPayload, {
+              vapidDetails: {
+                subject: vapid.subject,
+                publicKey: vapid.publicKey,
+                privateKey: vapid.privateKey,
+              },
+            });
+            return { ok: true };
+          } catch (err) {
+            console.error('web push error:', err.statusCode || '', err.message);
+            if (err && (err.statusCode === 404 || err.statusCode === 410)) {
+              pool.query('DELETE FROM patient_push_tokens WHERE token=$1', [raw]).catch(() => {});
+            }
+            return { ok: false, statusCode: err?.statusCode, error: err?.message };
+          }
+        })
+      );
+      const sentCount = settled.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
+      webResult = { ok: sentCount > 0, sent: sentCount, total: webSubs.length };
+    } catch (e) {
+      console.error('web push setup error:', e.message);
+      webResult = { ok: false, error: e.message };
+    }
+  }
+
+  if (expoResult && !webResult) return expoResult;
+  if (webResult && !expoResult) return webResult;
+  return {
+    ok: Boolean(expoResult?.ok || webResult?.ok),
+    expo: expoResult,
+    web: webResult,
+  };
 }
 
 // Notify the patient that owns an appointment.
@@ -257,4 +414,11 @@ module.exports = {
   notifyAppointmentBooked,
   notifyInvoiceOwner,
   isExpoPushToken,
+  isWebPushToken,
+  isPushToken,
+  parseWebPushSubscription,
+  canonicalizePushToken,
+  getVapidPublicKey,
+  getWebPush,
+  setWebPush,
 };

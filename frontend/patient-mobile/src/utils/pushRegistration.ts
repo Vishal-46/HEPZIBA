@@ -1,5 +1,5 @@
 import { Platform, Linking } from 'react-native';
-import { apiPost, apiRequest } from './apiClient';
+import { apiGet, apiPost, apiRequest } from './apiClient';
 import { savePushToken as persistPushToken, loadPushToken, clearPushToken } from './tokenStore';
 
 // Foreground presentation: show a banner and play sound even while the app is open.
@@ -34,10 +34,54 @@ export type PushRegistrationResult = {
   token: string | null;
   permissionStatus: string;
   errorMessage?: string;
+  requiresInstallOnIos?: boolean;
 };
 
+function isIosBrowserNotStandalone(): boolean {
+  if (Platform.OS !== 'web' || typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return false;
+  }
+  const ua = navigator.userAgent || '';
+  const isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!isIos) return false;
+  const standalone = Boolean((navigator as any).standalone) ||
+    (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches);
+  return !standalone;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+async function getOrRegisterWebServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+  if (Platform.OS !== 'web' || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return null;
+  }
+  const existing = await navigator.serviceWorker.getRegistration('/');
+  if (existing) {
+    await navigator.serviceWorker.ready.catch(() => {});
+    return existing;
+  }
+  const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  await navigator.serviceWorker.ready.catch(() => {});
+  return reg;
+}
+
 export async function checkNotificationPermission(): Promise<{ granted: boolean; status: string }> {
-  if (Platform.OS === 'web') return { granted: false, status: 'web' };
+  if (Platform.OS === 'web') {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      return { granted: false, status: 'unavailable' };
+    }
+    const status = Notification.permission;
+    return { granted: status === 'granted', status };
+  }
   try {
     const Notifications = await import('expo-notifications');
     const { status } = await Notifications.getPermissionsAsync();
@@ -57,10 +101,87 @@ export async function openNotificationSettings(): Promise<void> {
   }
 }
 
+async function registerWebPushToken(): Promise<PushRegistrationResult> {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return { success: false, token: null, permissionStatus: 'unavailable' };
+  }
+  if (isIosBrowserNotStandalone()) {
+    return {
+      success: false,
+      token: null,
+      permissionStatus: 'ios-browser',
+      requiresInstallOnIos: true,
+      errorMessage: 'On iPhone, tap Share → Add to Home Screen, then open the installed app to enable push notifications.',
+    };
+  }
+  if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+    return {
+      success: false,
+      token: null,
+      permissionStatus: 'unsupported',
+      errorMessage: 'Push notifications are not supported in this browser.',
+    };
+  }
+
+  let perm = Notification.permission;
+  if (perm === 'default') {
+    perm = await Notification.requestPermission();
+  }
+  if (perm !== 'granted') {
+    return {
+      success: false,
+      token: null,
+      permissionStatus: perm,
+      errorMessage: 'Notification permission is blocked in browser settings. Enable it and tap Refresh.',
+    };
+  }
+
+  const reg = await getOrRegisterWebServiceWorker();
+  if (!reg || !reg.pushManager) {
+    return {
+      success: false,
+      token: null,
+      permissionStatus: 'unavailable',
+      errorMessage: 'Service worker is not ready yet. Reload the app and try again.',
+    };
+  }
+
+  const { publicKey } = await apiGet<{ publicKey: string }>('/patients/push-public-key');
+  if (!publicKey) {
+    return {
+      success: false,
+      token: null,
+      permissionStatus: perm,
+      errorMessage: 'Server Web Push key is not configured.',
+    };
+  }
+
+  let subscription = await reg.pushManager.getSubscription();
+  if (!subscription) {
+    subscription = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey) as unknown as BufferSource,
+    });
+  }
+
+  const serialized = JSON.stringify(subscription.toJSON());
+  await apiPost('/patients/push-token', {
+    token: serialized,
+    platform: 'web',
+  });
+  await persistPushToken(serialized);
+
+  return {
+    success: true,
+    token: serialized,
+    permissionStatus: 'granted',
+  };
+}
+
 export async function registerPushToken(): Promise<PushRegistrationResult> {
   try {
     if (Platform.OS === 'web') {
-      return { success: false, token: null, permissionStatus: 'web' };
+      return await registerWebPushToken();
     }
     await ensureHandler();
 
@@ -162,6 +283,30 @@ export async function registerPushToken(): Promise<PushRegistrationResult> {
 export async function addNotificationReceivedListener(
   cb: (notification: any) => void,
 ): Promise<{ remove(): void }> {
+  if (Platform.OS === 'web') {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return { remove() {} };
+    }
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'HEPZIBA_PUSH_RECEIVED') {
+        cb({
+          request: {
+            content: {
+              title: event.data.title,
+              body: event.data.body,
+              data: event.data.data,
+            },
+          },
+        });
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return {
+      remove() {
+        navigator.serviceWorker.removeEventListener('message', onMessage);
+      },
+    };
+  }
   try {
     await ensureHandler();
     const Notifications = await import('expo-notifications');
@@ -174,6 +319,31 @@ export async function addNotificationReceivedListener(
 export async function addNotificationResponseReceivedListener(
   cb: (response: any) => void,
 ): Promise<{ remove(): void }> {
+  if (Platform.OS === 'web') {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return { remove() {} };
+    }
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'HEPZIBA_NOTIFICATION_CLICK') {
+        cb({
+          notification: {
+            request: {
+              identifier: event.data.id || `web-${Date.now()}`,
+              content: {
+                data: event.data.data || {},
+              },
+            },
+          },
+        });
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return {
+      remove() {
+        navigator.serviceWorker.removeEventListener('message', onMessage);
+      },
+    };
+  }
   try {
     await ensureHandler();
     const Notifications = await import('expo-notifications');
@@ -185,14 +355,34 @@ export async function addNotificationResponseReceivedListener(
 
 /**
  * Returns the notification the app was launched from, if any.
- *
- * A response listener only fires for taps while the app is running; a tap that
- * cold-starts the app has to be read back explicitly or the user lands on the
- * home screen and the referenced record is never opened.
  */
 export async function getInitialNotificationResponse(): Promise<any | null> {
+  if (Platform.OS === 'web') {
+    if (typeof window === 'undefined') return null;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawId = params.get('appointmentId');
+      if (rawId && Number(rawId) > 0) {
+        const id = Number(rawId);
+        // Clean the query param so refresh doesn't re-trigger navigation.
+        params.delete('appointmentId');
+        const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+        return {
+          notification: {
+            request: {
+              identifier: `web-init-${id}`,
+              content: { data: { appointmentId: id } },
+            },
+          },
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
   try {
-    if (Platform.OS === 'web') return null;
     const Notifications = await import('expo-notifications');
     if (typeof Notifications.getLastNotificationResponseAsync !== 'function') return null;
     return await Notifications.getLastNotificationResponseAsync();
@@ -203,18 +393,19 @@ export async function getInitialNotificationResponse(): Promise<any | null> {
 
 /**
  * Deactivates this device's push token for the signed-in account.
- * Call before clearing the session on logout / account switch so the next
- * account on this phone does not receive the previous user's notifications.
- * Best effort: offline logout still proceeds.
  */
 export async function unregisterPushToken(): Promise<boolean> {
   try {
-    if (Platform.OS === 'web') return false;
     const token = await loadPushToken();
     await apiRequest('/patients/push-token', {
       method: 'DELETE',
       json: token ? { token } : {},
     });
+    if (Platform.OS === 'web' && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration('/').catch(() => null);
+      const sub = await reg?.pushManager?.getSubscription().catch(() => null);
+      await sub?.unsubscribe().catch(() => {});
+    }
     await clearPushToken();
     return true;
   } catch (e: any) {
@@ -224,8 +415,7 @@ export async function unregisterPushToken(): Promise<boolean> {
 }
 
 /**
- * Triggers an immediate local test notification on device.
- * Tests channel configuration, heads-up banner presentation, vibration, and sound.
+ * Triggers an immediate local test notification on device or PWA.
  */
 export async function sendLocalTestNotification(
   title = 'Hepziba Clinic',
@@ -233,8 +423,21 @@ export async function sendLocalTestNotification(
 ): Promise<boolean> {
   try {
     if (Platform.OS === 'web') {
-      console.log('Local notifications are not supported on web.');
-      return false;
+      if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
+        return false;
+      }
+      const reg = await getOrRegisterWebServiceWorker().catch(() => null);
+      if (reg && typeof reg.showNotification === 'function') {
+        await reg.showNotification(title, {
+          body,
+          icon: '/icons/icon-192.png',
+          badge: '/icons/icon-192.png',
+          data: { test: true },
+        });
+        return true;
+      }
+      new Notification(title, { body, icon: '/icons/icon-192.png' });
+      return true;
     }
     await ensureHandler();
     const Notifications = await import('expo-notifications');
@@ -256,7 +459,7 @@ export async function sendLocalTestNotification(
 }
 
 /**
- * Triggers a backend-initiated push notification through the server -> Expo -> FCM pipeline.
+ * Triggers a backend-initiated push notification through the server -> Expo / Web Push pipeline.
  */
 export async function testServerPush(): Promise<{ success: boolean; message: string }> {
   try {

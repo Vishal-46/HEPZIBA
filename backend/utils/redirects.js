@@ -9,7 +9,11 @@ function isAllowedMobileRedirect(url, options = {}) {
   if (!value) return false;
 
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
-  const rawAllowlist = options.allowlist ?? process.env.MOBILE_REDIRECT_ALLOWLIST ?? '';
+  const rawAllowlist = options.allowlist ?? [
+    process.env.MOBILE_REDIRECT_ALLOWLIST || '',
+    process.env.PWA_URL || '',
+    process.env.FRONTEND_URL || '',
+  ].filter(Boolean).join(',');
   const allowlist = String(rawAllowlist)
     .split(',')
     .map((entry) => entry.trim())

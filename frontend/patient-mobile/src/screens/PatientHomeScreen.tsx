@@ -181,8 +181,13 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
     token?: string | null;
     checked: boolean;
     errorMessage?: string;
+    requiresInstallOnIos?: boolean;
   }>({ granted: true, status: 'checking', checked: false });
   const [testingPush, setTestingPush] = useState(false);
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any>(null);
+  const [isStandalonePwa, setIsStandalonePwa] = useState(false);
+  const [isIosSafariBrowser, setIsIosSafariBrowser] = useState(false);
+  const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
 
   const [showBookModal, setShowBookModal] = useState(false);
   const [selectedDoctorId, setSelectedDoctorId] = useState<number | null>(null);
@@ -361,6 +366,7 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
             token: regRes.token,
             checked: true,
             errorMessage: regRes.errorMessage,
+            requiresInstallOnIos: regRes.requiresInstallOnIos,
           });
         }
         notifySub = await mod.addNotificationReceivedListener((notification) => {
@@ -572,6 +578,34 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
   useEffect(() => {
     setAvatarFailed(false);
   }, [avatarUri]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const nav = window.navigator as any;
+    const standalone =
+      Boolean(nav?.standalone) ||
+      Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+    setIsStandalonePwa(standalone);
+    const ua = String(nav?.userAgent || '').toLowerCase();
+    setIsIosSafariBrowser(/iphone|ipad|ipod/.test(ua) && !standalone);
+
+    const onBeforeInstallPrompt = (e: any) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e);
+    };
+    const onAppInstalled = () => {
+      setDeferredInstallPrompt(null);
+      setIsStandalonePwa(true);
+      setInfoText('Hepziba app installed on your device!');
+    };
+
+    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
 
   const onDateChange = useCallback(
     (_event: any, selected?: Date) => {
@@ -813,17 +847,75 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
         </View>
       )}
 
-      {!pushStatus.granted && pushStatus.checked && Platform.OS !== 'web' && (
+      {Platform.OS === 'web' &&
+        !isStandalonePwa &&
+        !installBannerDismissed &&
+        (deferredInstallPrompt ||
+          (isIosSafariBrowser && !(!pushStatus.granted && pushStatus.checked && pushStatus.requiresInstallOnIos))) && (
+          <View style={s.installBanner}>
+            <Ionicons name="download-outline" size={20} color="#0f4c81" />
+            <View style={s.notifWarningWrap}>
+              <Text style={s.installBannerTitle}>
+                {deferredInstallPrompt ? 'Install Hepziba App' : 'Install on iPhone'}
+              </Text>
+              <Text style={s.installBannerSub}>
+                {deferredInstallPrompt
+                  ? 'Add to your home screen for one-tap access and visit alerts.'
+                  : 'Tap Share (box with arrow) → Add to Home Screen.'}
+              </Text>
+            </View>
+            {deferredInstallPrompt ? (
+              <Button
+                mode="contained"
+                compact
+                buttonColor="#0f4c81"
+                onPress={async () => {
+                  try {
+                    await deferredInstallPrompt.prompt();
+                    const choice = await deferredInstallPrompt.userChoice;
+                    if (choice?.outcome === 'accepted') {
+                      setDeferredInstallPrompt(null);
+                      setIsStandalonePwa(true);
+                    }
+                  } catch (_) {}
+                }}
+                labelStyle={{ fontSize: 11, color: '#ffffff' }}
+              >
+                Install
+              </Button>
+            ) : (
+              <Button
+                mode="text"
+                compact
+                onPress={() => setInstallBannerDismissed(true)}
+                labelStyle={{ fontSize: 11, color: '#0f4c81' }}
+              >
+                Dismiss
+              </Button>
+            )}
+          </View>
+        )}
+
+      {!pushStatus.granted && pushStatus.checked && (
         <View style={s.notifWarningBanner}>
           <Ionicons name="notifications-off-outline" size={20} color="#b45309" />
           <Pressable
             onPress={() => {
-              void import('../utils/pushRegistration').then((m) => m.openNotificationSettings());
+              if (Platform.OS !== 'web') {
+                void import('../utils/pushRegistration').then((m) => m.openNotificationSettings());
+              }
             }}
             style={s.notifWarningWrap}
           >
-            <Text style={s.notifWarningTitle}>Notifications are disabled</Text>
-            <Text style={s.notifWarningSub}>Tap to allow notifications in phone Settings to get visit alerts.</Text>
+            <Text style={s.notifWarningTitle}>
+              {pushStatus.requiresInstallOnIos ? 'Install app for iPhone alerts' : 'Notifications are disabled'}
+            </Text>
+            <Text style={s.notifWarningSub}>
+              {pushStatus.errorMessage ||
+                (Platform.OS === 'web'
+                  ? 'Tap Enable to allow browser/PWA visit alerts.'
+                  : 'Tap to allow notifications in phone Settings to get visit alerts.')}
+            </Text>
           </Pressable>
           <Button
             mode="text"
@@ -841,8 +933,10 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
                   token: regRes.token,
                   checked: true,
                   errorMessage: regRes.errorMessage,
+                  requiresInstallOnIos: regRes.requiresInstallOnIos,
                 });
                 if (regRes.success) setInfoText('Notifications enabled and registered!');
+                else if (regRes.errorMessage) setErrorText(regRes.errorMessage);
               } catch (_) {}
               finally {
                 setTestingPush(false);
@@ -850,7 +944,7 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
             }}
             labelStyle={{ fontSize: 11, color: '#92400e' }}
           >
-            Refresh
+            {Platform.OS === 'web' ? 'Enable' : 'Refresh'}
           </Button>
         </View>
       )}
@@ -1066,65 +1160,127 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
 
               <Text style={s.cardTitle}>Pick a Date & Time</Text>
 
-              <View style={s.datetimeRow}>
-                <Button
-                  mode="outlined"
-                  style={s.flexButton}
-                  contentStyle={s.btnContent}
-                  hitSlop={HIT_SLOP}
-                  onPress={() => {
-                    setShowTimePicker(false);
-                    setShowDatePicker(true);
-                  }}
-                >
-                  Pick Date
-                </Button>
-                <Button
-                  mode="outlined"
-                  style={s.flexButton}
-                  contentStyle={s.btnContent}
-                  hitSlop={HIT_SLOP}
-                  onPress={() => {
-                    setShowDatePicker(false);
-                    setShowTimePicker(true);
-                  }}
-                >
-                  Pick Time
-                </Button>
-              </View>
-              <Text style={s.cardMeta}>Selected: {appointmentDate.toLocaleString()}</Text>
+              {Platform.OS === 'web' ? (
+                <View style={s.datetimeRow}>
+                  <View style={s.flexButton}>
+                    <Text style={s.rowMeta}>Date</Text>
+                    <input
+                      type="date"
+                      value={`${appointmentDate.getFullYear()}-${String(appointmentDate.getMonth() + 1).padStart(2, '0')}-${String(appointmentDate.getDate()).padStart(2, '0')}`}
+                      min={`${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`}
+                      onChange={(e: any) => {
+                        const val = String(e.target?.value || '');
+                        const [y, m, d] = val.split('-').map(Number);
+                        if (y && m && d) {
+                          setAppointmentDate((prev) => {
+                            const next = new Date(prev);
+                            next.setFullYear(y, m - 1, d);
+                            return next;
+                          });
+                        }
+                      }}
+                      style={{
+                        width: '100%',
+                        padding: 10,
+                        borderRadius: 8,
+                        border: '1px solid #cbd5e1',
+                        fontSize: 15,
+                        marginTop: 4,
+                        boxSizing: 'border-box',
+                      }}
+                    />
+                  </View>
+                  <View style={s.flexButton}>
+                    <Text style={s.rowMeta}>Time</Text>
+                    <input
+                      type="time"
+                      value={`${String(appointmentDate.getHours()).padStart(2, '0')}:${String(appointmentDate.getMinutes()).padStart(2, '0')}`}
+                      onChange={(e: any) => {
+                        const val = String(e.target?.value || '');
+                        const [hh, mm] = val.split(':').map(Number);
+                        if (Number.isFinite(hh) && Number.isFinite(mm)) {
+                          setAppointmentDate((prev) => {
+                            const next = new Date(prev);
+                            next.setHours(hh, mm, 0, 0);
+                            return next;
+                          });
+                        }
+                      }}
+                      style={{
+                        width: '100%',
+                        padding: 10,
+                        borderRadius: 8,
+                        border: '1px solid #cbd5e1',
+                        fontSize: 15,
+                        marginTop: 4,
+                        boxSizing: 'border-box',
+                      }}
+                    />
+                  </View>
+                </View>
+              ) : (
+                <>
+                  <View style={s.datetimeRow}>
+                    <Button
+                      mode="outlined"
+                      style={s.flexButton}
+                      contentStyle={s.btnContent}
+                      hitSlop={HIT_SLOP}
+                      onPress={() => {
+                        setShowTimePicker(false);
+                        setShowDatePicker(true);
+                      }}
+                    >
+                      Pick Date
+                    </Button>
+                    <Button
+                      mode="outlined"
+                      style={s.flexButton}
+                      contentStyle={s.btnContent}
+                      hitSlop={HIT_SLOP}
+                      onPress={() => {
+                        setShowDatePicker(false);
+                        setShowTimePicker(true);
+                      }}
+                    >
+                      Pick Time
+                    </Button>
+                  </View>
+                  <Text style={s.cardMeta}>Selected: {appointmentDate.toLocaleString()}</Text>
 
-              {showDatePicker && (
-                <DateTimePicker
-                  value={appointmentDate}
-                  mode="date"
-                  display={Platform.OS === 'ios' ? 'spinner' : 'default'}
-                  minimumDate={new Date()}
-                  onChange={onDateChange}
-                />
-              )}
-              {showTimePicker && (
-                <DateTimePicker
-                  value={appointmentDate}
-                  mode="time"
-                  display={Platform.OS === 'ios' ? 'spinner' : 'default'}
-                  onChange={onTimeChange}
-                />
-              )}
-              {Platform.OS === 'ios' && (showDatePicker || showTimePicker) && (
-                <Button
-                  mode="outlined"
-                  style={s.secondaryBtn}
-                  contentStyle={s.btnContent}
-                  labelStyle={s.secondaryBtnText}
-                  hitSlop={HIT_SLOP}
-                  onPress={() => {
-                    setShowDatePicker(false);
-                    setShowTimePicker(false);
-                  }}
-                >
-                  Done
-                </Button>
+                  {showDatePicker && (
+                    <DateTimePicker
+                      value={appointmentDate}
+                      mode="date"
+                      display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+                      minimumDate={new Date()}
+                      onChange={onDateChange}
+                    />
+                  )}
+                  {showTimePicker && (
+                    <DateTimePicker
+                      value={appointmentDate}
+                      mode="time"
+                      display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+                      onChange={onTimeChange}
+                    />
+                  )}
+                  {Platform.OS === 'ios' && (showDatePicker || showTimePicker) && (
+                    <Button
+                      mode="outlined"
+                      style={s.secondaryBtn}
+                      contentStyle={s.btnContent}
+                      labelStyle={s.secondaryBtnText}
+                      hitSlop={HIT_SLOP}
+                      onPress={() => {
+                        setShowDatePicker(false);
+                        setShowTimePicker(false);
+                      }}
+                    >
+                      Done
+                    </Button>
+                  )}
+                </>
               )}
 
               <FormField
@@ -1435,7 +1591,7 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
                     {pushStatus.granted ? 'Notifications are on' : 'Notifications are off'}
                   </Text>
                 </View>
-                {!pushStatus.granted && Platform.OS !== 'web' && (
+                {!pushStatus.granted && (
                   <Button
                     mode="text"
                     compact
@@ -1450,6 +1606,7 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
                           token: r.token,
                           checked: true,
                           errorMessage: r.errorMessage,
+                          requiresInstallOnIos: r.requiresInstallOnIos,
                         }));
                         if (r.success) setInfoText('Notifications enabled.');
                         else setErrorText(r.errorMessage || 'Could not enable notifications.');
@@ -1697,6 +1854,21 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
  */
 async function uploadPhotoAsync(localUri: string, mimeType?: string): Promise<string> {
   if (!CLOUDINARY_UPLOAD_URL) return localUri;
+  if (Platform.OS === 'web') {
+    const fileRes = await fetch(localUri);
+    const blob = await fileRes.blob();
+    const formData = new FormData();
+    formData.append('file', blob, 'profile.jpg');
+    if (CLOUDINARY_UPLOAD_PRESET) formData.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
+    const res = await fetch(CLOUDINARY_UPLOAD_URL, { method: 'POST', body: formData });
+    const payload = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(payload?.error?.message || 'Photo upload failed. Check your preset (must be Unsigned).');
+    }
+    const url = payload?.secure_url || payload?.url;
+    if (!url) throw new Error('Photo upload did not return a URL.');
+    return String(url);
+  }
   const parameters: Record<string, string> = {};
   if (CLOUDINARY_UPLOAD_PRESET) parameters.upload_preset = CLOUDINARY_UPLOAD_PRESET;
   const result = await new File(localUri).upload(CLOUDINARY_UPLOAD_URL, {
@@ -2047,6 +2219,19 @@ const s = StyleSheet.create({
   notifWarningWrap: { flex: 1, marginHorizontal: SPACING.s },
   notifWarningTitle: { color: '#92400e', fontFamily: FONT.bold, fontSize: 13 },
   notifWarningSub: { color: '#b45309', fontFamily: FONT.regular, fontSize: 11, marginTop: 1 },
+  installBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: SPACING.l,
+    marginBottom: SPACING.s,
+    padding: SPACING.s,
+    backgroundColor: '#e0f2fe',
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    borderColor: '#bae6fd',
+  },
+  installBannerTitle: { color: '#0f4c81', fontFamily: FONT.bold, fontSize: 13 },
+  installBannerSub: { color: '#0369a1', fontFamily: FONT.regular, fontSize: 11, marginTop: 1 },
   notifStatusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: SPACING.xs },
   notifStatusText: { fontFamily: FONT.medium, fontSize: 13, marginLeft: SPACING.xs },
   notifHelpText: { color: COLOR.accent, fontFamily: FONT.regular, fontSize: 12, marginBottom: SPACING.m },

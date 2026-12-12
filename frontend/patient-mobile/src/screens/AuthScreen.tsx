@@ -98,9 +98,19 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
     return false;
   };
 
-  // Listen for the backend -> app redirect (patient-mobile://auth?... or exp://...).
+  // Listen for the backend -> app redirect (patient-mobile://auth?... or exp://... or web URL).
   useEffect(() => {
     let cancelled = false;
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      const handled = handleDeepLink(window.location.href);
+      if (handled) {
+        try {
+          window.history.replaceState({}, '', '/');
+        } catch {
+          // ignore
+        }
+      }
+    }
     (async () => {
       try {
         const initial = await Linking.getInitialURL();
@@ -260,10 +270,17 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
       // Deep link the backend should return to. In Expo Go this is
       // exp://192.168.x.x:8081/--/auth; in a build it is patient-mobile://auth.
       // Google never sees this — only the backend does.
-      const returnUrl = Linking.createURL('auth');
+      const returnUrl =
+        Platform.OS === 'web' && typeof window !== 'undefined'
+          ? `${window.location.origin}/auth`
+          : Linking.createURL('auth');
       const startUrl =
         `${API_BASE_URL}/auth/google/start?redirect=${encodeURIComponent(returnUrl)}`;
       console.log(`[google] backend-oauth start platform=${Platform.OS}`);
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.location.assign(startUrl);
+        return;
+      }
       const result = await WebBrowser.openBrowserAsync(startUrl);
       // iOS/Android dismiss without a Linking event = user cancelled.
       if (result.type === 'dismiss' || result.type === 'cancel') {

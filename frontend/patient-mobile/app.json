@@ -8,7 +8,8 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.hepziba.patient"
     },
     "android": {
       "package": "com.hepziba.patient",
@@ -26,7 +27,13 @@
       "googleServicesFile": "./google-services.json"
     },
     "web": {
-      "favicon": "./assets/favicon.png"
+      "bundler": "metro",
+      "output": "single",
+      "favicon": "./assets/favicon.png",
+      "name": "Hepziba Clinic",
+      "shortName": "Hepziba",
+      "themeColor": "#0f4c81",
+      "backgroundColor": "#f8fafc"
     },
     "plugins": [
       "@react-native-community/datetimepicker",

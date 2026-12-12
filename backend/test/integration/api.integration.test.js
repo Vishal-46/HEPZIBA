@@ -1208,6 +1208,52 @@ nodeTest('API integration: Express + PGlite', async (t) => {
     }
   });
 
+  await test('web push (PWA): public key, subscription save, dispatch, and logout cleanup', async () => {
+    const pub = await req('GET', '/patients/push-public-key');
+    eq(pub.status, 200, JSON.stringify(pub.body));
+    assert(typeof pub.body.publicKey === 'string' && pub.body.publicKey.length > 20, 'missing VAPID publicKey');
+
+    const crypto = require('crypto');
+    const realWebpush = await push.getWebPush();
+    const sentWeb = [];
+    push.setWebPush({
+      generateVAPIDKeys: realWebpush.generateVAPIDKeys.bind(realWebpush),
+      sendNotification: async (sub, payload, opts) => {
+        sentWeb.push({ sub, payload: JSON.parse(payload), opts });
+        return { statusCode: 201 };
+      },
+    });
+    try {
+      const subObj = {
+        endpoint: 'https://web.push.apple.com/QTestEndpoint123',
+        keys: {
+          p256dh: crypto.randomBytes(65).toString('base64url'),
+          auth: crypto.randomBytes(16).toString('base64url'),
+        },
+      };
+      const save = await req('POST', '/patients/push-token', {
+        token: patientB.token,
+        body: { token: JSON.stringify(subObj), platform: 'web' },
+      });
+      eq(save.status, 200, JSON.stringify(save.body));
+
+      const tp = await req('POST', '/patients/test-push', { token: patientB.token });
+      eq(tp.status, 200, JSON.stringify(tp.body));
+      const hit = sentWeb.find((x) => x.sub.endpoint === subObj.endpoint);
+      assert(hit, 'webpush.sendNotification was not called for PWA subscription');
+      assert(hit.opts?.vapidDetails?.publicKey === pub.body.publicKey, 'VAPID publicKey mismatch');
+
+      const del = await req('DELETE', '/patients/push-token', {
+        token: patientB.token,
+        body: { token: JSON.stringify(subObj) },
+      });
+      eq(del.status, 200);
+      assert(!(await push.tokensForUser(ids['patient.b@example.test'])).includes(JSON.stringify(subObj)), 'web push token not deactivated');
+    } finally {
+      push.setWebPush(realWebpush);
+    }
+  });
+
   // ================================================================
   // DB session timezone + startup schema validation
   // ================================================================
