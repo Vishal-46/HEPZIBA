@@ -26,6 +26,7 @@ import {
   isJwtExpiringSoon,
   RefreshTransientError,
 } from './src/utils/apiClient';
+import { ensureWebServiceWorker } from './src/utils/webServiceWorker';
 import { API_BASE_URL } from './src/config/api';
 
 const paperTheme = {
@@ -48,12 +49,118 @@ export default function App() {
   sessionRef.current = session;
   const loggingOutRef = useRef(false);
   const inflightRefreshRef = useRef<Promise<string | null> | null>(null);
+  const pwaRegistrationRef = useRef<ServiceWorkerRegistration | null>(null);
+  const reloadAfterPwaUpdateRef = useRef(false);
+  const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false);
+  const [deferredPwaInstallPrompt, setDeferredPwaInstallPrompt] = useState<any>(null);
 
   const [fontsLoaded] = useFonts({
     Manrope_400Regular,
     Manrope_500Medium,
     Manrope_700Bold,
   });
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+
+    const onBeforeInstallPrompt = (event: any) => {
+      event.preventDefault();
+      setDeferredPwaInstallPrompt(event);
+    };
+    const onAppInstalled = () => setDeferredPwaInstallPrompt(null);
+
+    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (
+      Platform.OS !== 'web' ||
+      typeof navigator === 'undefined' ||
+      !('serviceWorker' in navigator)
+    ) {
+      return;
+    }
+
+    if (typeof navigator.storage?.persist === 'function') {
+      void navigator.storage.persist().then((persisted) => {
+        if (!persisted) {
+          console.info('Persistent storage was not granted; the browser may evict offline app assets.');
+        }
+      }).catch((error) => {
+        console.warn('Could not request persistent PWA storage:', error);
+      });
+    }
+
+    let disposed = false;
+    let registration: ServiceWorkerRegistration | null = null;
+    let installingWorker: ServiceWorker | null = null;
+
+    const onControllerChange = () => {
+      if (reloadAfterPwaUpdateRef.current) window.location.reload();
+    };
+
+    const onUpdateFound = () => {
+      installingWorker = registration?.installing ?? null;
+      installingWorker?.addEventListener('statechange', onInstallingStateChange);
+    };
+
+    const onInstallingStateChange = () => {
+      if (installingWorker?.state === 'installed' && navigator.serviceWorker.controller) {
+        setPwaUpdateAvailable(true);
+      }
+      if (installingWorker && installingWorker.state !== 'installing') {
+        installingWorker.removeEventListener('statechange', onInstallingStateChange);
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    void ensureWebServiceWorker()
+      .then((serviceWorkerRegistration) => {
+        if (disposed || !serviceWorkerRegistration) return;
+        registration = serviceWorkerRegistration;
+        pwaRegistrationRef.current = serviceWorkerRegistration;
+        serviceWorkerRegistration.addEventListener('updatefound', onUpdateFound);
+        if (serviceWorkerRegistration.waiting && navigator.serviceWorker.controller) {
+          setPwaUpdateAvailable(true);
+        }
+        void serviceWorkerRegistration.update().catch((error) => {
+          console.error('Could not check for a PWA update:', error);
+        });
+      })
+      .catch((error) => {
+        console.error('Could not register the PWA service worker:', error);
+      });
+
+    return () => {
+      disposed = true;
+      pwaRegistrationRef.current = null;
+      navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+      registration?.removeEventListener('updatefound', onUpdateFound);
+      installingWorker?.removeEventListener('statechange', onInstallingStateChange);
+    };
+  }, []);
+
+  const applyPwaUpdate = useCallback(() => {
+    const waitingWorker = pwaRegistrationRef.current?.waiting;
+    if (!waitingWorker) {
+      console.error('A PWA update was requested, but no waiting service worker is available.');
+      setPwaUpdateAvailable(false);
+      return;
+    }
+
+    reloadAfterPwaUpdateRef.current = true;
+    try {
+      waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+    } catch (error) {
+      reloadAfterPwaUpdateRef.current = false;
+      console.error('Could not activate the PWA update:', error);
+    }
+  }, []);
 
   const handleLogout = useCallback(async () => {
     if (loggingOutRef.current) return;
@@ -310,6 +417,10 @@ export default function App() {
             <PatientHomeScreen
               user={session.user}
               onLogout={() => void handleLogout()}
+              pwaUpdateAvailable={pwaUpdateAvailable}
+              onApplyPwaUpdate={applyPwaUpdate}
+              deferredPwaInstallPrompt={deferredPwaInstallPrompt}
+              onPwaInstallPromptConsumed={() => setDeferredPwaInstallPrompt(null)}
             />
           ) : (
             <AuthScreen onLoginSuccess={(s) => void handleLoginSuccess(s)} />

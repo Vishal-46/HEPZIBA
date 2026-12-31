@@ -16,6 +16,26 @@ if (fs.existsSync(publicDir)) {
   fs.cpSync(publicDir, distDir, { recursive: true, force: true });
 }
 
+const pwaAssets = [];
+const collectAssets = (directory) => {
+  if (fs.existsSync(directory)) {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const filePath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        collectAssets(filePath);
+      } else if (entry.isFile() && !entry.name.endsWith('.map')) {
+        pwaAssets.push(`/${path.relative(distDir, filePath).split(path.sep).join('/')}`);
+      }
+    }
+  }
+};
+collectAssets(path.join(distDir, '_expo', 'static'));
+collectAssets(path.join(distDir, 'assets'));
+fs.writeFileSync(
+  path.join(distDir, 'pwa-assets.json'),
+  JSON.stringify({ assets: pwaAssets }, null, 2),
+);
+
 let html = fs.readFileSync(indexPath, 'utf8');
 
 const pwaHeadTags = [
@@ -45,4 +65,4 @@ html = html.replace(
 );
 
 fs.writeFileSync(indexPath, html, 'utf8');
-console.log('PWA manifest, Apple meta tags, and service worker injected into dist/');
+console.log('PWA manifest and Apple metadata added to dist/');

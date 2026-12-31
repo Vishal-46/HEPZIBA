@@ -73,7 +73,14 @@ type Prescription = {
 };
 type Invoice = { id: number; invoice_date?: string; total_amount?: number; status?: string };
 
-type Props = { user: User; onLogout: () => void };
+type Props = {
+  user: User;
+  onLogout: () => void;
+  pwaUpdateAvailable?: boolean;
+  onApplyPwaUpdate?: () => void;
+  deferredPwaInstallPrompt?: any;
+  onPwaInstallPromptConsumed?: () => void;
+};
 type TabKey = 'home' | 'book' | 'records' | 'profile' | 'clinic';
 
 const PRIORITY_OPTIONS = ['normal', 'urgent'];
@@ -153,7 +160,14 @@ export default function PatientHomeScreen(props: Props) {
   );
 }
 
-function PatientHomeScreenContent({ user, onLogout }: Props) {
+function PatientHomeScreenContent({
+  user,
+  onLogout,
+  pwaUpdateAvailable = false,
+  onApplyPwaUpdate,
+  deferredPwaInstallPrompt: deferredInstallPrompt = null,
+  onPwaInstallPromptConsumed,
+}: Props) {
   const navigation = useNavigation<any>();
   const topInset = Platform.OS === 'android' ? StatusBar.currentHeight || 0 : 0;
   const [tab, setTab] = useState<TabKey>('home');
@@ -184,7 +198,6 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
     requiresInstallOnIos?: boolean;
   }>({ granted: true, status: 'checking', checked: false });
   const [testingPush, setTestingPush] = useState(false);
-  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any>(null);
   const [isStandalonePwa, setIsStandalonePwa] = useState(false);
   const [isIosSafariBrowser, setIsIosSafariBrowser] = useState(false);
   const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
@@ -358,7 +371,8 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
       try {
         const mod = await import('../utils/pushRegistration');
         if (cancelled) return;
-        const regRes = await mod.registerPushToken();
+        const permission = await mod.checkNotificationPermission();
+        const regRes = permission.granted ? await mod.registerPushToken() : null;
         if (!cancelled && regRes) {
           setPushStatus({
             granted: regRes.success,
@@ -367,6 +381,12 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
             checked: true,
             errorMessage: regRes.errorMessage,
             requiresInstallOnIos: regRes.requiresInstallOnIos,
+          });
+        } else if (!cancelled) {
+          setPushStatus({
+            granted: false,
+            status: permission.status,
+            checked: true,
           });
         }
         notifySub = await mod.addNotificationReceivedListener((notification) => {
@@ -450,6 +470,11 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
       if (nextState === 'active') {
         try {
           const mod = await import('../utils/pushRegistration');
+          const permission = await mod.checkNotificationPermission();
+          if (!permission.granted) {
+            setPushStatus({ granted: false, status: permission.status, checked: true });
+            return;
+          }
           const regRes = await mod.registerPushToken();
           if (regRes) {
             setPushStatus({
@@ -589,20 +614,13 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
     const ua = String(nav?.userAgent || '').toLowerCase();
     setIsIosSafariBrowser(/iphone|ipad|ipod/.test(ua) && !standalone);
 
-    const onBeforeInstallPrompt = (e: any) => {
-      e.preventDefault();
-      setDeferredInstallPrompt(e);
-    };
     const onAppInstalled = () => {
-      setDeferredInstallPrompt(null);
       setIsStandalonePwa(true);
       setInfoText('Hepziba app installed on your device!');
     };
 
-    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
     window.addEventListener('appinstalled', onAppInstalled);
     return () => {
-      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
       window.removeEventListener('appinstalled', onAppInstalled);
     };
   }, []);
@@ -847,54 +865,76 @@ function PatientHomeScreenContent({ user, onLogout }: Props) {
         </View>
       )}
 
-      {Platform.OS === 'web' &&
-        !isStandalonePwa &&
-        !installBannerDismissed &&
-        (deferredInstallPrompt ||
-          (isIosSafariBrowser && !(!pushStatus.granted && pushStatus.checked && pushStatus.requiresInstallOnIos))) && (
-          <View style={s.installBanner}>
-            <Ionicons name="download-outline" size={20} color="#0f4c81" />
-            <View style={s.notifWarningWrap}>
-              <Text style={s.installBannerTitle}>
-                {deferredInstallPrompt ? 'Install Hepziba App' : 'Install on iPhone'}
-              </Text>
-              <Text style={s.installBannerSub}>
-                {deferredInstallPrompt
-                  ? 'Add to your home screen for one-tap access and visit alerts.'
-                  : 'Tap Share (box with arrow) → Add to Home Screen.'}
-              </Text>
-            </View>
-            {deferredInstallPrompt ? (
-              <Button
-                mode="contained"
-                compact
-                buttonColor="#0f4c81"
-                onPress={async () => {
-                  try {
-                    await deferredInstallPrompt.prompt();
-                    const choice = await deferredInstallPrompt.userChoice;
-                    if (choice?.outcome === 'accepted') {
-                      setDeferredInstallPrompt(null);
-                      setIsStandalonePwa(true);
-                    }
-                  } catch (_) {}
-                }}
-                labelStyle={{ fontSize: 11, color: '#ffffff' }}
-              >
-                Install
-              </Button>
-            ) : (
-              <Button
-                mode="text"
-                compact
-                onPress={() => setInstallBannerDismissed(true)}
-                labelStyle={{ fontSize: 11, color: '#0f4c81' }}
-              >
-                Dismiss
-              </Button>
-            )}
+      {Platform.OS === 'web' && pwaUpdateAvailable && (
+        <View style={s.installBanner}>
+          <View style={s.notifWarningWrap}>
+            <Text style={s.installBannerTitle}>Update available</Text>
+            <Text style={s.installBannerSub}>Refresh to use the latest version of Hepziba.</Text>
           </View>
-        )}
+          <Button
+            mode="contained"
+            compact
+            buttonColor="#0f4c81"
+            onPress={onApplyPwaUpdate}
+            labelStyle={{ fontSize: 11, color: '#ffffff' }}
+          >
+            Refresh
+          </Button>
+        </View>
+      )}
+
+      {Platform.OS === 'web' && !isStandalonePwa && !installBannerDismissed && (
+        <View style={s.installBanner}>
+          <Ionicons name="download-outline" size={20} color="#0f4c81" />
+          <View style={s.notifWarningWrap}>
+            <Text style={s.installBannerTitle}>
+              {deferredInstallPrompt
+                ? 'Install Hepziba App'
+                : isIosSafariBrowser
+                  ? 'Install on iPhone or iPad'
+                  : 'Add Hepziba to your device'}
+            </Text>
+            <Text style={s.installBannerSub}>
+              {deferredInstallPrompt
+                ? 'Add to your home screen for one-tap access and visit alerts.'
+                : isIosSafariBrowser
+                  ? 'Tap Share (box with arrow) → Add to Home Screen.'
+                  : 'Open your browser menu and look for Install or Add to Home Screen. Availability varies by browser.'}
+            </Text>
+          </View>
+          {deferredInstallPrompt ? (
+            <Button
+              mode="contained"
+              compact
+              buttonColor="#0f4c81"
+              onPress={async () => {
+                try {
+                  await deferredInstallPrompt.prompt();
+                  const choice = await deferredInstallPrompt.userChoice;
+                  onPwaInstallPromptConsumed?.();
+                  if (choice?.outcome === 'accepted') {
+                    setIsStandalonePwa(true);
+                  }
+                } catch (error) {
+                  setErrorText(error instanceof Error ? error.message : 'Could not start installation.');
+                }
+              }}
+              labelStyle={{ fontSize: 11, color: '#ffffff' }}
+            >
+              Install
+            </Button>
+          ) : (
+            <Button
+              mode="text"
+              compact
+              onPress={() => setInstallBannerDismissed(true)}
+              labelStyle={{ fontSize: 11, color: '#0f4c81' }}
+            >
+              Dismiss
+            </Button>
+          )}
+        </View>
+      )}
 
       {!pushStatus.granted && pushStatus.checked && (
         <View style={s.notifWarningBanner}>

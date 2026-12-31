@@ -1,19 +1,99 @@
-/* Hepziba Clinic PWA Service Worker: Web Push + Safe App Shell */
+/* Hepziba Clinic PWA Service Worker: safe app shell + Web Push */
+const CACHE_NAME = 'hepziba-shell-v1';
+const APP_SHELL_URLS = [
+  '/',
+  '/manifest.json',
+  '/pwa-assets.json',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+  '/apple-touch-icon.png',
+];
+
 self.addEventListener('install', (event) => {
-  event.waitUntil(self.skipWaiting());
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const shellResponse = await fetch('/', { cache: 'reload' });
+      if (!shellResponse.ok) throw new Error(`App shell request failed (${shellResponse.status})`);
+      await cache.put('/', shellResponse.clone());
+
+      await cache.addAll(APP_SHELL_URLS.slice(1));
+      const assetsResponse = await cache.match('/pwa-assets.json');
+      const assetsManifest = await assetsResponse.json();
+      if (!Array.isArray(assetsManifest.assets)) {
+        throw new Error('PWA asset manifest is invalid.');
+      }
+      const assetUrls = assetsManifest.assets
+        .map((asset) => new URL(asset, self.location.origin))
+        .filter(
+          (url) =>
+            url.origin === self.location.origin &&
+            (url.pathname.startsWith('/_expo/static/') || url.pathname.startsWith('/assets/'))
+        )
+        .map((url) => url.href);
+      await cache.addAll([...new Set(assetUrls)]);
+    })()
+  );
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      const cacheNames = await caches.keys();
+      await Promise.all(
+        cacheNames
+          .filter((name) => name.startsWith('hepziba-shell-') && name !== CACHE_NAME)
+          .map((name) => caches.delete(name))
+      );
+      await self.clients.claim();
+    })()
+  );
 });
 
-// Lightweight pass-through fetch handler for Android Chrome PWA installability;
-// intentionally does not cache API or medical/auth responses.
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SKIP_WAITING') {
+    event.waitUntil(self.skipWaiting());
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
-  event.respondWith(fetch(event.request));
+
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request).then(async (response) => {
+        if (response.ok) {
+          const cache = await caches.open(CACHE_NAME);
+          await cache.put('/', response.clone());
+        }
+        return response;
+      }).catch(async () => {
+        const cachedShell = await caches.match('/');
+        if (cachedShell) return cachedShell;
+        throw new Error('No network response or cached app shell is available.');
+      })
+    );
+    return;
+  }
+
+  // Only cache exported app bundles and assets. API, auth, and user data remain
+  // network-only; user-uploaded images and other dynamic content are excluded.
+  if (url.pathname.startsWith('/_expo/static/') || url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(event.request).then((cached) => {
+        if (cached) return cached;
+        return fetch(event.request).then(async (response) => {
+          if (response.ok) {
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put(event.request, response.clone());
+          }
+          return response;
+        });
+      })
+    );
+  }
 });
 
 self.addEventListener('push', (event) => {

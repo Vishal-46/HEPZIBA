@@ -5,7 +5,8 @@
   "rewrites": [
     { "source": "/sw.js", "destination": "/sw.js" },
     { "source": "/manifest.json", "destination": "/manifest.json" },
-    { "source": "/((?!assets/|icons/|favicon\\.png|apple-touch-icon\\.png|sw\\.js|manifest\\.json).*)", "destination": "/index.html" }
+    { "source": "/pwa-assets.json", "destination": "/pwa-assets.json" },
+    { "source": "/((?!assets/|icons/|favicon\\.png|apple-touch-icon\\.png|sw\\.js|manifest\\.json|pwa-assets\\.json).*)", "destination": "/index.html" }
   ],
   "headers": [
     {

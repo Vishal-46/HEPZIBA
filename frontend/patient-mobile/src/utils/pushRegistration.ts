@@ -1,6 +1,7 @@
 import { Platform, Linking } from 'react-native';
 import { apiGet, apiPost, apiRequest } from './apiClient';
 import { savePushToken as persistPushToken, loadPushToken, clearPushToken } from './tokenStore';
+import { ensureWebServiceWorker } from './webServiceWorker';
 
 // Foreground presentation: show a banner and play sound even while the app is open.
 let handlerSet = false;
@@ -58,20 +59,6 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
     outputArray[i] = rawData.charCodeAt(i);
   }
   return outputArray;
-}
-
-async function getOrRegisterWebServiceWorker(): Promise<ServiceWorkerRegistration | null> {
-  if (Platform.OS !== 'web' || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
-    return null;
-  }
-  const existing = await navigator.serviceWorker.getRegistration('/');
-  if (existing) {
-    await navigator.serviceWorker.ready.catch(() => {});
-    return existing;
-  }
-  const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-  await navigator.serviceWorker.ready.catch(() => {});
-  return reg;
 }
 
 export async function checkNotificationPermission(): Promise<{ granted: boolean; status: string }> {
@@ -136,7 +123,7 @@ async function registerWebPushToken(): Promise<PushRegistrationResult> {
     };
   }
 
-  const reg = await getOrRegisterWebServiceWorker();
+  const reg = await ensureWebServiceWorker();
   if (!reg || !reg.pushManager) {
     return {
       success: false,
@@ -426,7 +413,7 @@ export async function sendLocalTestNotification(
       if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
         return false;
       }
-      const reg = await getOrRegisterWebServiceWorker().catch(() => null);
+      const reg = await ensureWebServiceWorker().catch(() => null);
       if (reg && typeof reg.showNotification === 'function') {
         await reg.showNotification(title, {
           body,
