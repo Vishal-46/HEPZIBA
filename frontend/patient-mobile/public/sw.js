@@ -13,25 +13,36 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      const shellResponse = await fetch('/', { cache: 'reload' });
-      if (!shellResponse.ok) throw new Error(`App shell request failed (${shellResponse.status})`);
-      await cache.put('/', shellResponse.clone());
-
-      await cache.addAll(APP_SHELL_URLS.slice(1));
-      const assetsResponse = await cache.match('/pwa-assets.json');
-      const assetsManifest = await assetsResponse.json();
-      if (!Array.isArray(assetsManifest.assets)) {
-        throw new Error('PWA asset manifest is invalid.');
+      try {
+        const shellResponse = await fetch('/', { cache: 'reload' });
+        if (shellResponse.ok) {
+          await cache.put('/', shellResponse.clone());
+        }
+      } catch {
+        // Allow SW install to proceed even if offline during update check.
       }
-      const assetUrls = assetsManifest.assets
-        .map((asset) => new URL(asset, self.location.origin))
-        .filter(
-          (url) =>
-            url.origin === self.location.origin &&
-            (url.pathname.startsWith('/_expo/static/') || url.pathname.startsWith('/assets/'))
-        )
-        .map((url) => url.href);
-      await cache.addAll([...new Set(assetUrls)]);
+
+      await Promise.allSettled(APP_SHELL_URLS.slice(1).map((url) => cache.add(url)));
+
+      try {
+        const assetsResponse = await cache.match('/pwa-assets.json');
+        if (assetsResponse) {
+          const assetsManifest = await assetsResponse.json();
+          if (Array.isArray(assetsManifest.assets)) {
+            const assetUrls = assetsManifest.assets
+              .map((asset) => new URL(asset, self.location.origin))
+              .filter(
+                (url) =>
+                  url.origin === self.location.origin &&
+                  (url.pathname.startsWith('/_expo/static/') || url.pathname.startsWith('/assets/'))
+              )
+              .map((url) => url.href);
+            await Promise.allSettled([...new Set(assetUrls)].map((url) => cache.add(url)));
+          }
+        }
+      } catch {
+        // Non-fatal: runtime fetch handler caches assets on demand.
+      }
     })()
   );
 });

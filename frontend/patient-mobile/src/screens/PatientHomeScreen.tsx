@@ -80,6 +80,7 @@ type Props = {
   onApplyPwaUpdate?: () => void;
   deferredPwaInstallPrompt?: any;
   onPwaInstallPromptConsumed?: () => void;
+  onOpenPwaInstallGuide?: () => void;
 };
 type TabKey = 'home' | 'book' | 'records' | 'profile' | 'clinic';
 
@@ -167,6 +168,7 @@ function PatientHomeScreenContent({
   onApplyPwaUpdate,
   deferredPwaInstallPrompt: deferredInstallPrompt = null,
   onPwaInstallPromptConsumed,
+  onOpenPwaInstallGuide,
 }: Props) {
   const navigation = useNavigation<any>();
   const topInset = Platform.OS === 'android' ? StatusBar.currentHeight || 0 : 0;
@@ -387,6 +389,8 @@ function PatientHomeScreenContent({
             granted: false,
             status: permission.status,
             checked: true,
+            errorMessage: permission.errorMessage,
+            requiresInstallOnIos: permission.requiresInstallOnIos,
           });
         }
         notifySub = await mod.addNotificationReceivedListener((notification) => {
@@ -472,7 +476,13 @@ function PatientHomeScreenContent({
           const mod = await import('../utils/pushRegistration');
           const permission = await mod.checkNotificationPermission();
           if (!permission.granted) {
-            setPushStatus({ granted: false, status: permission.status, checked: true });
+            setPushStatus({
+              granted: false,
+              status: permission.status,
+              checked: true,
+              errorMessage: permission.errorMessage,
+              requiresInstallOnIos: permission.requiresInstallOnIos,
+            });
             return;
           }
           const regRes = await mod.registerPushToken();
@@ -924,14 +934,26 @@ function PatientHomeScreenContent({
               Install
             </Button>
           ) : (
-            <Button
-              mode="text"
-              compact
-              onPress={() => setInstallBannerDismissed(true)}
-              labelStyle={{ fontSize: 11, color: '#0f4c81' }}
-            >
-              Dismiss
-            </Button>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              {onOpenPwaInstallGuide && (
+                <Button
+                  mode="text"
+                  compact
+                  onPress={onOpenPwaInstallGuide}
+                  labelStyle={{ fontSize: 11, color: '#0f4c81', fontWeight: '700' }}
+                >
+                  How to
+                </Button>
+              )}
+              <Button
+                mode="text"
+                compact
+                onPress={() => setInstallBannerDismissed(true)}
+                labelStyle={{ fontSize: 11, color: '#64748b' }}
+              >
+                Dismiss
+              </Button>
+            </View>
           )}
         </View>
       )}

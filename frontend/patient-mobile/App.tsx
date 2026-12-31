@@ -11,6 +11,7 @@ import { Provider as PaperProvider, DefaultTheme } from 'react-native-paper';
 import { NavigationContainer } from '@react-navigation/native';
 import AuthScreen from './src/screens/AuthScreen';
 import PatientHomeScreen from './src/screens/PatientHomeScreen';
+import PwaInstallPrompt from './src/components/PwaInstallPrompt';
 import { COLOR } from './theme';
 import type { Session, User } from './src/utils/sessionTypes';
 import {
@@ -53,6 +54,7 @@ export default function App() {
   const reloadAfterPwaUpdateRef = useRef(false);
   const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false);
   const [deferredPwaInstallPrompt, setDeferredPwaInstallPrompt] = useState<any>(null);
+  const [installGuideOpen, setInstallGuideOpen] = useState(false);
 
   const [fontsLoaded] = useFonts({
     Manrope_400Regular,
@@ -367,9 +369,7 @@ export default function App() {
   // Proactively refresh expiring access token when returning to foreground so
   // resumed sessions stay seamlessly logged in across idle periods.
   useEffect(() => {
-    if (Platform.OS === 'web') return;
-    const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active') return;
+    const refreshIfNeeded = () => {
       const cur = sessionRef.current;
       if (!cur?.token || !cur.refreshToken) return;
       if (isJwtExpiringSoon(cur.token)) {
@@ -383,6 +383,19 @@ export default function App() {
             // Keep session on transient/offline error.
           });
       }
+    };
+
+    if (Platform.OS === 'web') {
+      if (typeof document === 'undefined') return;
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') refreshIfNeeded();
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') refreshIfNeeded();
     });
     return () => sub.remove();
   }, [handleLogout, refreshAccessToken]);
@@ -421,10 +434,17 @@ export default function App() {
               onApplyPwaUpdate={applyPwaUpdate}
               deferredPwaInstallPrompt={deferredPwaInstallPrompt}
               onPwaInstallPromptConsumed={() => setDeferredPwaInstallPrompt(null)}
+              onOpenPwaInstallGuide={() => setInstallGuideOpen(true)}
             />
           ) : (
             <AuthScreen onLoginSuccess={(s) => void handleLoginSuccess(s)} />
           )}
+          <PwaInstallPrompt
+            deferredPrompt={deferredPwaInstallPrompt}
+            onPromptConsumed={() => setDeferredPwaInstallPrompt(null)}
+            forceOpen={installGuideOpen}
+            onCloseForceOpen={() => setInstallGuideOpen(false)}
+          />
         </View>
       </PaperProvider>
     </NavigationContainer>

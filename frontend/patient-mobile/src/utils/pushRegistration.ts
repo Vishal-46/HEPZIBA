@@ -61,13 +61,38 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
-export async function checkNotificationPermission(): Promise<{ granted: boolean; status: string }> {
+export async function checkNotificationPermission(): Promise<{
+  granted: boolean;
+  status: string;
+  requiresInstallOnIos?: boolean;
+  errorMessage?: string;
+}> {
   if (Platform.OS === 'web') {
+    if (isIosBrowserNotStandalone()) {
+      return {
+        granted: false,
+        status: 'ios-browser',
+        requiresInstallOnIos: true,
+        errorMessage:
+          'On iPhone/iPad, open in Safari, tap Share → Add to Home Screen, then open the installed app to enable alerts.',
+      };
+    }
     if (typeof window === 'undefined' || !('Notification' in window)) {
-      return { granted: false, status: 'unavailable' };
+      return {
+        granted: false,
+        status: 'unavailable',
+        errorMessage: 'Push notifications are not supported in this browser.',
+      };
     }
     const status = Notification.permission;
-    return { granted: status === 'granted', status };
+    return {
+      granted: status === 'granted',
+      status,
+      errorMessage:
+        status === 'denied'
+          ? 'Notification permission is blocked in browser settings. Enable it and tap Refresh.'
+          : undefined,
+    };
   }
   try {
     const Notifications = await import('expo-notifications');
@@ -149,6 +174,24 @@ async function registerWebPushToken(): Promise<PushRegistrationResult> {
       userVisibleOnly: true,
       applicationServerKey: urlBase64ToUint8Array(publicKey) as unknown as BufferSource,
     });
+  } else {
+    try {
+      const existingKey = subscription.options?.applicationServerKey;
+      const expectedKey = urlBase64ToUint8Array(publicKey);
+      if (existingKey && existingKey.byteLength === expectedKey.byteLength) {
+        const existingBytes = new Uint8Array(existingKey);
+        const mismatch = existingBytes.some((b, idx) => b !== expectedKey[idx]);
+        if (mismatch) {
+          await subscription.unsubscribe();
+          subscription = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: expectedKey as unknown as BufferSource,
+          });
+        }
+      }
+    } catch {
+      // Keep existing subscription if options inspection is unsupported.
+    }
   }
 
   const serialized = JSON.stringify(subscription.toJSON());
