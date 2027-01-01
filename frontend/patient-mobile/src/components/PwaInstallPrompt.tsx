@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Button } from 'react-native-paper';
@@ -104,6 +104,10 @@ export default function PwaInstallPrompt({
   const [errorMsg, setErrorMsg] = useState('');
 
   const platformKind = useMemo(() => detectWebPlatform(), []);
+  const onPromptConsumedRef = useRef(onPromptConsumed);
+  onPromptConsumedRef.current = onPromptConsumed;
+  const onInstalledRef = useRef(onInstalled);
+  onInstalledRef.current = onInstalled;
 
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof window === 'undefined') return;
@@ -117,8 +121,8 @@ export default function PwaInstallPrompt({
     const onAppInstalled = () => {
       setStandalone(true);
       setVisible(false);
-      onPromptConsumed();
-      onInstalled?.();
+      onPromptConsumedRef.current();
+      onInstalledRef.current?.();
     };
     window.addEventListener('appinstalled', onAppInstalled);
 
@@ -126,14 +130,14 @@ export default function PwaInstallPrompt({
     if (!isStandalonePwa() && !wasRecentlyDismissed()) {
       timer = setTimeout(() => {
         if (!isStandalonePwa()) setVisible(true);
-      }, 900);
+      }, 600);
     }
 
     return () => {
       if (timer) clearTimeout(timer);
       window.removeEventListener('appinstalled', onAppInstalled);
     };
-  }, [onInstalled, onPromptConsumed]);
+  }, []);
 
   useEffect(() => {
     if (Platform.OS !== 'web') return;

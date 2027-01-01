@@ -55,6 +55,7 @@ export default function App() {
   const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false);
   const [deferredPwaInstallPrompt, setDeferredPwaInstallPrompt] = useState<any>(null);
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
+  const clearDeferredInstallPrompt = useCallback(() => setDeferredPwaInstallPrompt(null), []);
 
   const [fontsLoaded] = useFonts({
     Manrope_400Regular,
@@ -475,7 +476,7 @@ export default function App() {
               pwaUpdateAvailable={pwaUpdateAvailable}
               onApplyPwaUpdate={applyPwaUpdate}
               deferredPwaInstallPrompt={deferredPwaInstallPrompt}
-              onPwaInstallPromptConsumed={() => setDeferredPwaInstallPrompt(null)}
+              onPwaInstallPromptConsumed={clearDeferredInstallPrompt}
               onOpenPwaInstallGuide={() => setInstallGuideOpen(true)}
             />
           ) : (
@@ -483,7 +484,7 @@ export default function App() {
           )}
           <PwaInstallPrompt
             deferredPrompt={deferredPwaInstallPrompt}
-            onPromptConsumed={() => setDeferredPwaInstallPrompt(null)}
+            onPromptConsumed={clearDeferredInstallPrompt}
             forceOpen={installGuideOpen}
             onCloseForceOpen={() => setInstallGuideOpen(false)}
           />
