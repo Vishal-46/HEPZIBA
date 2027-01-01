@@ -68,6 +68,22 @@ for (const tag of pwaHeadTags) {
   }
 }
 
+const earlyInstallScript = `<script>
+  window.__hepzibaDeferredInstallPrompt = null;
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();
+    window.__hepzibaDeferredInstallPrompt = e;
+    window.dispatchEvent(new CustomEvent('hepziba:beforeinstallprompt'));
+  });
+  window.addEventListener('appinstalled', function () {
+    window.__hepzibaDeferredInstallPrompt = null;
+  });
+</script>`;
+
+if (!html.includes('__hepzibaDeferredInstallPrompt')) {
+  html = html.replace('</head>', `  ${earlyInstallScript}\n</head>`);
+}
+
 html = html.replace(
   /<title>[^<]*<\/title>/i,
   '<title>Hepziba Chest Clinic</title>',

@@ -15,6 +15,7 @@ import * as Linking from 'expo-linking';
 import { API_BASE_URL } from '../config/api';
 import { COLOR, FONT, RADIUS, SHADOW, SPACING } from '../../theme';
 import type { Session, User } from '../utils/sessionTypes';
+import { isStandalonePwa } from '../components/PwaInstallPrompt';
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -51,6 +52,7 @@ type AuthMode = 'login' | 'register' | 'verify' | 'forgot';
 
 type Props = {
   onLoginSuccess: (session: Session) => void;
+  onOpenPwaInstallGuide?: () => void;
 };
 
 function asSession(payload: any): Session {
@@ -61,7 +63,7 @@ function asSession(payload: any): Session {
   return refreshToken ? { token, refreshToken, user } : { token, user };
 }
 
-export default function AuthScreen({ onLoginSuccess }: Props) {
+export default function AuthScreen({ onLoginSuccess, onOpenPwaInstallGuide }: Props) {
   const [mode, setMode] = useState<AuthMode>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -575,6 +577,17 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
                   : 'Already have an account? Sign in'}
               </Text>
             </TouchableOpacity>
+
+            {Platform.OS === 'web' && onOpenPwaInstallGuide && !isStandalonePwa() && (
+              <TouchableOpacity
+                style={[s.switchBtn, { marginTop: SPACING.s }]}
+                onPress={onOpenPwaInstallGuide}
+              >
+                <Text style={[s.switchText, { fontSize: 13, textDecorationLine: 'underline' }]}>
+                  Install Hepziba App on your phone / browser
+                </Text>
+              </TouchableOpacity>
+            )}
           </View>
         </View>
       </KeyboardAvoidingView>

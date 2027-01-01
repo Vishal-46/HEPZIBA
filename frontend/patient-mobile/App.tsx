@@ -55,7 +55,12 @@ export default function App() {
   const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false);
   const [deferredPwaInstallPrompt, setDeferredPwaInstallPrompt] = useState<any>(null);
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
-  const clearDeferredInstallPrompt = useCallback(() => setDeferredPwaInstallPrompt(null), []);
+  const clearDeferredInstallPrompt = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      (window as any).__hepzibaDeferredInstallPrompt = null;
+    }
+    setDeferredPwaInstallPrompt(null);
+  }, []);
 
   const [fontsLoaded] = useFonts({
     Manrope_400Regular,
@@ -66,16 +71,31 @@ export default function App() {
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof window === 'undefined') return;
 
+    const earlyPrompt = (window as any).__hepzibaDeferredInstallPrompt;
+    if (earlyPrompt) {
+      setDeferredPwaInstallPrompt(earlyPrompt);
+    }
+
     const onBeforeInstallPrompt = (event: any) => {
       event.preventDefault();
+      (window as any).__hepzibaDeferredInstallPrompt = event;
       setDeferredPwaInstallPrompt(event);
     };
-    const onAppInstalled = () => setDeferredPwaInstallPrompt(null);
+    const onEarlyPromptCaptured = () => {
+      const captured = (window as any).__hepzibaDeferredInstallPrompt;
+      if (captured) setDeferredPwaInstallPrompt(captured);
+    };
+    const onAppInstalled = () => {
+      (window as any).__hepzibaDeferredInstallPrompt = null;
+      setDeferredPwaInstallPrompt(null);
+    };
 
     window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    window.addEventListener('hepziba:beforeinstallprompt', onEarlyPromptCaptured);
     window.addEventListener('appinstalled', onAppInstalled);
     return () => {
       window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+      window.removeEventListener('hepziba:beforeinstallprompt', onEarlyPromptCaptured);
       window.removeEventListener('appinstalled', onAppInstalled);
     };
   }, []);
@@ -480,7 +500,10 @@ export default function App() {
               onOpenPwaInstallGuide={() => setInstallGuideOpen(true)}
             />
           ) : (
-            <AuthScreen onLoginSuccess={(s) => void handleLoginSuccess(s)} />
+            <AuthScreen
+              onLoginSuccess={(s) => void handleLoginSuccess(s)}
+              onOpenPwaInstallGuide={() => setInstallGuideOpen(true)}
+            />
           )}
           <PwaInstallPrompt
             deferredPrompt={deferredPwaInstallPrompt}

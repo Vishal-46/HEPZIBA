@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Button } from 'react-native-paper';
 import { COLOR, FONT, RADIUS, SPACING } from '../../theme';
@@ -279,9 +279,12 @@ export default function PwaInstallPrompt({
   })();
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={() => closePopup(true)}>
-      <View style={styles.backdrop}>
-        <View style={styles.card}>
+    <View
+      style={styles.backdrop}
+      accessibilityRole="none"
+      {...(Platform.OS === 'web' ? ({ role: 'dialog', 'aria-modal': 'true' } as any) : {})}
+    >
+      <View style={styles.card}>
           <View style={styles.headerRow}>
             <View style={styles.iconBadge}>
               <Ionicons name="download-outline" size={22} color="#0f4c81" />
@@ -352,15 +355,30 @@ export default function PwaInstallPrompt({
               </Button>
             )}
           </View>
-        </View>
       </View>
-    </Modal>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   backdrop: {
-    flex: 1,
+    ...(Platform.OS === 'web'
+      ? ({
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          zIndex: 99999,
+        } as any)
+      : {
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          zIndex: 99999,
+        }),
     backgroundColor: 'rgba(15, 23, 42, 0.55)',
     justifyContent: 'center',
     alignItems: 'center',
