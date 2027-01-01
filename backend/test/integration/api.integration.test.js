@@ -231,14 +231,22 @@ nodeTest('API integration: Express + PGlite', async (t) => {
     eq((await req('POST', '/auth/refresh', { body: { refreshToken: s2.refreshToken } })).status, 401);
   });
 
+  function lastMailOtp(recipient) {
+    const mail = [...sentMails].reverse().find((m) => m.to === recipient);
+    assert(mail, `no email sent to ${recipient}`);
+    const match = String(mail.text || mail.html || '').match(/\b(\d{6})\b/);
+    assert(match, `no 6-digit OTP found in email to ${recipient}`);
+    return match[1];
+  }
+
   await test('password reset revokes old access + refresh and changes password', async () => {
     const s = await login('patient.a@example.test');
     await new Promise((r) => setTimeout(r, 1100)); // cross the 1s iat boundary
     const forgot = await req('POST', '/auth/forgot-password', { body: { email: 'patient.a@example.test' } });
     eq(forgot.status, 200, `forgot-password: ${JSON.stringify(forgot.body)}`);
     const codeRow = await db.query('SELECT reset_code, reset_code_expires_at, NOW() AS now FROM users WHERE id=$1', [ids['patient.a@example.test']]);
-    const code = codeRow.rows[0].reset_code;
-    assert(/^\d{6}$/.test(code), 'reset code not stored');
+    assert(/^[0-9a-f]{64}$/i.test(codeRow.rows[0].reset_code), 'reset code hash not stored');
+    const code = lastMailOtp('patient.a@example.test');
     const reset = await req('POST', '/auth/reset-password', { body: { email: 'patient.a@example.test', code, newPassword: 'NewPassw0rd!' } });
     eq(reset.status, 200, `reset-password: ${JSON.stringify(reset.body)}`);
     eq((await req('GET', '/patients/me', { token: s.token })).status, 401, 'old access token still valid');
@@ -250,14 +258,14 @@ nodeTest('API integration: Express + PGlite', async (t) => {
     eq((await req('GET', '/patients/me', { token: fresh.body.token })).status, 200, 'fresh token rejected after reset');
     // restore known password for the rest of the suite
     await req('POST', '/auth/forgot-password', { body: { email: 'patient.a@example.test' } });
-    const code2 = (await db.query('SELECT reset_code FROM users WHERE id=$1', [ids['patient.a@example.test']])).rows[0].reset_code;
+    const code2 = lastMailOtp('patient.a@example.test');
     await req('POST', '/auth/reset-password', { body: { email: 'patient.a@example.test', code: code2, newPassword: 'Passw0rd!' } });
     patientA = await login('patient.a@example.test');
   });
 
   await test('invalid reset code / short password rejected', async () => {
     await req('POST', '/auth/forgot-password', { body: { email: 'patient.b@example.test' } });
-    const code = (await db.query('SELECT reset_code FROM users WHERE id=$1', [ids['patient.b@example.test']])).rows[0].reset_code;
+    const code = lastMailOtp('patient.b@example.test');
     eq((await req('POST', '/auth/reset-password', { body: { email: 'patient.b@example.test', code: '000000', newPassword: 'AnotherPass1!' } })).status, 400);
     eq((await req('POST', '/auth/reset-password', { body: { email: 'patient.b@example.test', code, newPassword: 'short' } })).status, 400);
     await db.query(`UPDATE users SET reset_code_expires_at = NOW() - INTERVAL '1 minute' WHERE id=$1`, [ids['patient.b@example.test']]);
@@ -275,8 +283,8 @@ nodeTest('API integration: Express + PGlite', async (t) => {
     const reg = await req('POST', '/auth/register/patient', { body: { name: 'New Patient', email, password: 'Passw0rd!' } });
     eq(reg.status, 201, JSON.stringify(reg.body));
     const row = await db.query('SELECT verification_code, email_verified FROM users WHERE email=$1', [email]);
-    const code = row.rows[0].verification_code;
-    assert(/^\d{6}$/.test(code), 'verification code not stored');
+    assert(/^[0-9a-f]{64}$/i.test(row.rows[0].verification_code), 'verification code hash not stored');
+    const code = lastMailOtp(email);
     eq(row.rows[0].email_verified, false);
     eq((await req('POST', '/auth/login', { body: { email, password: 'Passw0rd!' } })).status, 403, 'unverified user could log in');
     eq((await req('POST', '/auth/verify-email', { body: { email, code } })).status, 200, 'fresh verification code rejected');
@@ -284,7 +292,7 @@ nodeTest('API integration: Express + PGlite', async (t) => {
     // Expired code must still be rejected.
     const email2 = 'expired.patient@example.test';
     await req('POST', '/auth/register/patient', { body: { name: 'Expired Patient', email: email2, password: 'Passw0rd!' } });
-    const code2 = (await db.query('SELECT verification_code FROM users WHERE email=$1', [email2])).rows[0].verification_code;
+    const code2 = lastMailOtp(email2);
     await db.query(`UPDATE users SET verification_code_expires_at = NOW() - INTERVAL '1 minute' WHERE email=$1`, [email2]);
     eq((await req('POST', '/auth/verify-email', { body: { email: email2, code: code2 } })).status, 400, 'expired code accepted');
   });
@@ -1298,6 +1306,69 @@ nodeTest('API integration: Express + PGlite', async (t) => {
     const h = await req('GET', '/health/db');
     eq(h.status, 200);
     eq(h.body && h.body.db, 'up');
+  });
+
+  // ================================================================
+  group('Security hardening regressions');
+  // ================================================================
+  await test('google callback rejects missing or forged state before exchanging code', async () => {
+    const r = await fetch(`${baseUrl}/auth/google/callback?code=fake`, { redirect: 'manual' });
+    eq(r.status, 400);
+    const body = await r.json();
+    assert(body.error && /state/i.test(body.error));
+  });
+
+  await test('admin cannot demote the last active admin via PUT /admin/users/:id', async () => {
+    const r = await req('PUT', `/admin/users/${ids['admin@example.test']}`, {
+      token: admin.token,
+      body: { role: 'patient' },
+    });
+    eq(r.status, 400);
+  });
+
+  await test('PUT /patients/:id preserves fields on null and rejects malformed vitals', async () => {
+    const list = await req('GET', '/patients?limit=20&reveal=contact', { token: admin.token });
+    eq(list.status, 200);
+    const pat = list.body.find((p) => p.email === 'patient.a@example.test');
+    assert(pat, 'patient.a not found');
+    const pid = pat.patient_id || pat.id;
+
+    const badSpo2 = await req('PUT', `/patients/${pid}`, { token: admin.token, body: { spo2: 'abc' } });
+    eq(badSpo2.status, 400);
+    const badDob = await req('PUT', `/patients/${pid}`, { token: admin.token, body: { dob: '2024-02-31' } });
+    eq(badDob.status, 400);
+
+    const nullPatch = await req('PUT', `/patients/${pid}`, {
+      token: admin.token,
+      body: { age: null, spo2: null, mobile: null, address: null },
+    });
+    eq(nullPatch.status, 200, JSON.stringify(nullPatch.body));
+
+    const after = await req('GET', `/patients/${pid}?reveal=contact`, { token: admin.token });
+    eq(after.status, 200);
+    eq(after.body.age, 35);
+    eq(after.body.spo2, 98);
+    eq(after.body.mobile, '9111111111');
+    eq(after.body.address, 'Synthetic Street');
+  });
+
+  await test('PUT /doctors/me rejects direct email mutation', async () => {
+    const r = await req('PUT', '/doctors/me', {
+      token: doctor.token,
+      body: { email: 'hijack.doctor@example.test' },
+    });
+    eq(r.status, 400);
+  });
+
+  await test('POST /patients/walkin treats whitespace vitals/dob as null instead of 0 or 500', async () => {
+    const r = await req('POST', '/patients/walkin', {
+      token: admin.token,
+      body: { name: 'Walkin Blank Vitals', age: '   ', dob: '   ', spo2: '  ' },
+    });
+    eq(r.status, 201, JSON.stringify(r.body));
+    eq(r.body.patient.age, null);
+    eq(r.body.patient.dob, null);
+    eq(r.body.patient.spo2, null);
   });
 
   // ================================================================

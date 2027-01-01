@@ -18,7 +18,6 @@ HEPZIBA CHEST CLINIC.docx
 node_modules/
 npm-debug.log
 yarn-error.log
-package-lock.json
 
 # IDE & Editor
 .vscode/
@@ -48,8 +47,10 @@ docs/
 
 # OS Files
 Thumbs.db
-.thumbs.dbrep/CLIENT_COMMUNICATION_STRATEGY.md
+.thumbs.db
+rep/CLIENT_COMMUNICATION_STRATEGY.md
 rep/CLIENT_PRESENTATION_PLAN.md
+*.dump
 
 backend/pid.txt
 hepziba.json

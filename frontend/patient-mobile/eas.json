@@ -9,7 +9,12 @@
       "distribution": "internal"
     },
     "preview": {
-      "distribution": "internal"
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://hepziba-backend.vercel.app",
+        "EXPO_PUBLIC_CLOUDINARY_URL": "https://api.cloudinary.com/v1_1/spcl5z0z/image/upload",
+        "EXPO_PUBLIC_CLOUDINARY_UPLOAD_PRESET": "Clinic"
+      }
     },
     "simulator": {
       "distribution": "internal",
@@ -23,7 +28,12 @@
       }
     },
     "production": {
-      "autoIncrement": true
+      "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://hepziba-backend.vercel.app",
+        "EXPO_PUBLIC_CLOUDINARY_URL": "https://api.cloudinary.com/v1_1/spcl5z0z/image/upload",
+        "EXPO_PUBLIC_CLOUDINARY_UPLOAD_PRESET": "Clinic"
+      }
     }
   },
   "submit": {

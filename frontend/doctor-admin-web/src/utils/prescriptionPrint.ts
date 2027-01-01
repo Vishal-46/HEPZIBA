@@ -23,8 +23,9 @@ export function printPrescription(
     })
     .join('');
 
+  const apptId = Math.trunc(Number(appointment.id) || 0);
   const win = window.open('', '_blank', 'width=800,height=900');
-  const html = `<!doctype html><html><head><title>Prescription #${appointment.id}</title>
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Prescription #${apptId}</title>
 <style>
 body{font-family:Arial,sans-serif;padding:32px;color:#1c242b}
 h1{font-size:22px;margin:0}table{width:100%;border-collapse:collapse;margin-top:16px}
@@ -33,12 +34,12 @@ td,th{border:1px solid #999;padding:8px;font-size:14px;text-align:left}
 @media print{button{display:none}}
 </style></head><body>
 <h1>${escapeHtml(clinicName)} — Prescription</h1>
-<p class="muted">Appointment #${appointment.id} · ${escapeHtml(formatDate(appointment.scheduled_at))}</p>
+<p class="muted">Appointment #${apptId} · ${escapeHtml(formatDate(appointment.scheduled_at))}</p>
 <p><strong>Patient:</strong> ${escapeHtml(String(appointment.patient_name ?? 'Patient'))} · Aadhaar: ${escapeHtml(maskAadhaar(appointment.patient_aadhaar ?? appointment.aadhaar))}</p>
 <p><strong>Notes:</strong> ${escapeHtml(notes || appointment.notes || '—')}</p>
 <table><thead><tr><th>#</th><th>Medicine</th><th>Dosage</th><th>Food</th></tr></thead><tbody>${rows}</tbody></table>
 <p class="muted">Generated locally via window.print — no edge function required.</p>
-<button onclick="window.print()">Print / Save PDF</button>
+<button class="print-btn" type="button">Print / Save PDF</button>
 </body></html>`;
 
   if (!win) {
@@ -46,15 +47,18 @@ td,th{border:1px solid #999;padding:8px;font-size:14px;text-align:left}
     window.print();
     return;
   }
+  win.opener = null;
   win.document.write(html);
   win.document.close();
+  win.document.querySelector('.print-btn')?.addEventListener('click', () => win.print());
   win.focus();
 }
 
-function escapeHtml(value: string): string {
-  return value
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }

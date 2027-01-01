@@ -34,7 +34,10 @@ export default function InvoiceDetailScreen({ route, navigation }: any) {
     };
   }, [invoice.id]);
 
-  const medTotal = (lines ?? []).reduce((s, l) => s + Number(l.total ?? 0), 0);
+  const medTotalCents = (lines ?? []).reduce(
+    (sum, l) => sum + Math.round((Number(l.total ?? 0) || 0) * 100),
+    0,
+  );
 
   return (
     <SafeAreaView style={s.container}>
@@ -65,7 +68,9 @@ export default function InvoiceDetailScreen({ route, navigation }: any) {
             <View style={s.divider} />
             <View style={s.line}>
               <Text style={s.lineName}>Medicines total</Text>
-              <Text style={s.lineAmt}>Rs {medTotal.toFixed(2)}</Text>
+              <Text style={s.lineAmt}>
+                {linesError ? 'Unavailable' : `Rs ${(medTotalCents / 100).toFixed(2)}`}
+              </Text>
             </View>
             <View style={s.line}>
               <Text style={s.lineName}>Doctor charge</Text>

@@ -335,7 +335,12 @@ export default function DoctorPanel() {
                 </div>
                 <div>
                   <p className="label">Status</p>
-                  <select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Visit status">
+                  <select
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value)}
+                    aria-label="Visit status"
+                    disabled={normalizeStatus(selected.status) === 'done' || normalizeStatus(selected.status) === 'cancelled'}
+                  >
                     <option value="confirmed">confirmed</option>
                     <option value="done">done</option>
                     <option value="cancelled">cancelled</option>

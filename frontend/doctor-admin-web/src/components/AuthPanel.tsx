@@ -30,11 +30,20 @@ export default function AuthPanel({ onSuccess, onError, onInfo }: AuthPanelProps
         email: email.trim().toLowerCase(),
         password,
       });
-      onSuccess(res.data);
       const nextRole = res.data.user.role;
-      navigate(nextRole === 'admin' ? '/admin' : nextRole === 'doctor' ? '/doctor' : '/', {
-        replace: true,
-      });
+      if (nextRole !== 'admin' && nextRole !== 'doctor') {
+        void apiClient
+          .post(
+            '/auth/logout',
+            res.data.refreshToken ? { refreshToken: res.data.refreshToken } : {},
+            res.data.token ? { headers: { Authorization: `Bearer ${res.data.token}` } } : undefined,
+          )
+          .catch(() => {});
+        onError('Only doctor and admin accounts can sign in here. Patients should use the mobile app.');
+        return;
+      }
+      onSuccess(res.data);
+      navigate(nextRole === 'admin' ? '/admin' : '/doctor', { replace: true });
     } catch (error) {
       onError(apiErrorMessage(error, 'Login failed — check email and password.'));
     } finally {

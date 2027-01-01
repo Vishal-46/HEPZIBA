@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -17,6 +17,35 @@ import { COLOR, FONT, RADIUS, SHADOW, SPACING } from '../../theme';
 import type { Session, User } from '../utils/sessionTypes';
 
 WebBrowser.maybeCompleteAuthSession();
+
+const OAUTH_NONCE_KEY = 'hepziba.oauth.nonce';
+
+function generateClientNonce(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getRandomBytes } = require('expo-crypto') as typeof import('expo-crypto');
+    bytes.set(getRandomBytes(16));
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 15_000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Request timed out. Check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 type AuthMode = 'login' | 'register' | 'verify' | 'forgot';
 
@@ -45,6 +74,7 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
   const [infoText, setInfoText] = useState('');
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [googleError, setGoogleError] = useState('');
+  const pendingOAuthNonceRef = useRef<string | null>(null);
 
   // Backend-mediated Google OAuth: the app never talks to Google directly,
   // so Google never sees an exp:// redirect (which it blocks with 400).
@@ -67,9 +97,38 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
       return false;
     }
     const path = String(parsed?.path ?? '');
-    // Only handle our auth return (patient-mobile://auth or exp://.../--/auth).
-    if (!path.startsWith('auth') && !url.includes('auth?') && !url.includes('auth&')) return false;
-    const qp = (parsed?.queryParams ?? {}) as Record<string, any>;
+    const hashIdx = url.indexOf('#');
+    const hashParams: Record<string, string> = {};
+    if (hashIdx !== -1) {
+      const sp = new URLSearchParams(url.slice(hashIdx + 1));
+      sp.forEach((v, k) => {
+        hashParams[k] = v;
+      });
+    }
+    const qp = {
+      ...((parsed?.queryParams ?? {}) as Record<string, any>),
+      ...hashParams,
+    };
+    const cleanPath = path.replace(/^\/+/, '');
+    const isAuthRoute = cleanPath === 'auth' || String(parsed?.hostname ?? '') === 'auth';
+    if (!isAuthRoute || (!qp.token && !qp.error)) return false;
+
+    const expectedNonce =
+      Platform.OS === 'web' && typeof sessionStorage !== 'undefined'
+        ? sessionStorage.getItem(OAUTH_NONCE_KEY)
+        : pendingOAuthNonceRef.current;
+    if (Platform.OS === 'web' && typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(OAUTH_NONCE_KEY);
+    } else {
+      pendingOAuthNonceRef.current = null;
+    }
+
+    if (!expectedNonce || qp.client_nonce !== expectedNonce) {
+      setIsGoogleLoading(false);
+      setGoogleError('OAuth session mismatch. Please try signing in again.');
+      return true;
+    }
+
     if (qp.error) {
       setIsGoogleLoading(false);
       setGoogleError(String(qp.error));
@@ -137,7 +196,7 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
     setGoogleError('');
     try {
       if (mode === 'register') {
-        const registerResponse = await fetch(`${API_BASE_URL}/auth/register/patient`, {
+        const registerResponse = await fetchWithTimeout(`${API_BASE_URL}/auth/register/patient`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -163,7 +222,7 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
         return;
       }
       if (mode === 'verify') {
-        const verifyResponse = await fetch(`${API_BASE_URL}/auth/verify-email`, {
+        const verifyResponse = await fetchWithTimeout(`${API_BASE_URL}/auth/verify-email`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -176,7 +235,7 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
           throw new Error(verifyPayload?.error ?? 'Verification failed.');
         setInfoText('Email verified. Signing you in...');
         // Auto-login with the credentials just registered.
-        const loginResponse = await fetch(`${API_BASE_URL}/auth/login`, {
+        const loginResponse = await fetchWithTimeout(`${API_BASE_URL}/auth/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
@@ -213,13 +272,13 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
           setInfoText('OTP sent. Enter it below with your new password.');
           return;
         }
-        const resetResponse = await fetch(`${API_BASE_URL}/auth/reset-password`, {
+        const resetResponse = await fetchWithTimeout(`${API_BASE_URL}/auth/reset-password`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             email: email.trim().toLowerCase(),
             code: code.trim(),
-            newPassword: newPassword.trim(),
+            newPassword,
           }),
         });
         const resetPayload = await safeJson(resetResponse);
@@ -233,7 +292,7 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
         setInfoText('Password reset successful. Sign in with your new password.');
         return;
       }
-      const loginResponse = await fetch(`${API_BASE_URL}/auth/login`, {
+      const loginResponse = await fetchWithTimeout(`${API_BASE_URL}/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
@@ -274,8 +333,14 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
         Platform.OS === 'web' && typeof window !== 'undefined'
           ? `${window.location.origin}/auth`
           : Linking.createURL('auth');
+      const clientNonce = generateClientNonce();
+      if (Platform.OS === 'web' && typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(OAUTH_NONCE_KEY, clientNonce);
+      } else {
+        pendingOAuthNonceRef.current = clientNonce;
+      }
       const startUrl =
-        `${API_BASE_URL}/auth/google/start?redirect=${encodeURIComponent(returnUrl)}`;
+        `${API_BASE_URL}/auth/google/start?redirect=${encodeURIComponent(returnUrl)}&client_nonce=${encodeURIComponent(clientNonce)}`;
       console.log(`[google] backend-oauth start platform=${Platform.OS}`);
       if (Platform.OS === 'web' && typeof window !== 'undefined') {
         window.location.assign(startUrl);
@@ -310,7 +375,7 @@ export default function AuthScreen({ onLoginSuccess }: Props) {
     setIsLoading(true);
     setErrorText('');
     try {
-      const res = await fetch(`${API_BASE_URL}/auth/resend-verification`, {
+      const res = await fetchWithTimeout(`${API_BASE_URL}/auth/resend-verification`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: email.trim().toLowerCase() }),

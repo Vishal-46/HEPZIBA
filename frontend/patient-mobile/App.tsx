@@ -177,14 +177,21 @@ export default function App() {
       // would attempt refresh / onUnauthorized on an expired JWT).
       if (stale?.token) {
         try {
-          await fetch(`${API_BASE_URL}/patients/push-token`, {
-            method: 'DELETE',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${stale.token}`,
-            },
-            body: JSON.stringify(pushToken ? { token: pushToken } : {}),
-          });
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 4000);
+          try {
+            await fetch(`${API_BASE_URL}/patients/push-token`, {
+              method: 'DELETE',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${stale.token}`,
+              },
+              body: JSON.stringify(pushToken ? { token: pushToken } : {}),
+              signal: ctrl.signal,
+            });
+          } finally {
+            clearTimeout(t);
+          }
         } catch {
           // /auth/logout below also deactivates pushToken using refreshToken.
         }
@@ -203,17 +210,24 @@ export default function App() {
       // denylists the access jti, and deactivates pushToken even when JWT expired.
       if (stale?.token || stale?.refreshToken) {
         try {
-          await fetch(`${API_BASE_URL}/auth/logout`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(stale.token ? { Authorization: `Bearer ${stale.token}` } : {}),
-            },
-            body: JSON.stringify({
-              ...(stale.refreshToken ? { refreshToken: stale.refreshToken } : {}),
-              ...(pushToken ? { pushToken } : {}),
-            }),
-          });
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 4000);
+          try {
+            await fetch(`${API_BASE_URL}/auth/logout`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(stale.token ? { Authorization: `Bearer ${stale.token}` } : {}),
+              },
+              body: JSON.stringify({
+                ...(stale.refreshToken ? { refreshToken: stale.refreshToken } : {}),
+                ...(pushToken ? { pushToken } : {}),
+              }),
+              signal: ctrl.signal,
+            });
+          } finally {
+            clearTimeout(t);
+          }
         } catch {
           // Offline logout still clears the local session below.
         }
@@ -236,10 +250,20 @@ export default function App() {
   }, []);
 
   const refreshAccessToken = useCallback(async (): Promise<string | null> => {
+    if (loggingOutRef.current) return null;
     if (inflightRefreshRef.current) return inflightRefreshRef.current;
-    const run = (async (): Promise<string | null> => {
-      const stale = sessionRef.current ?? (await loadSession().catch(() => null));
-      if (!stale?.refreshToken) return null;
+
+    const executeRefresh = async (previousToken?: string): Promise<string | null> => {
+      if (loggingOutRef.current) return null;
+      const latest = await loadSession().catch(() => null);
+      const stale = latest ?? sessionRef.current;
+      if (loggingOutRef.current || !stale?.refreshToken) return null;
+      if (previousToken && stale.token !== previousToken && !isJwtExpiringSoon(stale.token)) {
+        sessionRef.current = stale;
+        setSession(stale);
+        return stale.token;
+      }
+
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 15000);
       try {
@@ -250,16 +274,27 @@ export default function App() {
           signal: controller.signal,
         });
         if (res.status === 401 || res.status === 400) {
-          // Definitive server rejection (expired/revoked/invalid refresh token).
           return null;
         }
         if (!res.ok) {
-          // 5xx / 429 / cold-start failure: do NOT wipe user's persisted login.
           throw new RefreshTransientError(`Refresh failed (${res.status})`);
         }
         const payload = (await res.json().catch(() => null)) as any;
         if (!payload?.token || !payload?.user) {
           throw new RefreshTransientError('Invalid refresh response');
+        }
+        const afterFetch = await loadSession().catch(() => null);
+        if (
+          loggingOutRef.current ||
+          !afterFetch?.refreshToken ||
+          afterFetch.refreshToken !== stale.refreshToken
+        ) {
+          void fetch(`${API_BASE_URL}/auth/logout`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${payload.token}` },
+            body: JSON.stringify(payload.refreshToken ? { refreshToken: payload.refreshToken } : {}),
+          }).catch(() => {});
+          return null;
         }
         const next: Session = {
           token: String(payload.token),
@@ -270,8 +305,8 @@ export default function App() {
         setSession(next);
         try {
           await saveSession(next);
-        } catch {
-          // In-memory session still works for this launch.
+        } catch (err) {
+          console.warn('saveSession failed after refresh:', err instanceof Error ? err.message : err);
         }
         return next.token;
       } catch (err) {
@@ -282,7 +317,14 @@ export default function App() {
       } finally {
         clearTimeout(timer);
       }
-    })().finally(() => {
+    };
+
+    const prevToken = sessionRef.current?.token;
+    const run = (
+      Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.locks?.request
+        ? navigator.locks.request('hepziba-patient-auth-refresh', () => executeRefresh(prevToken))
+        : executeRefresh(prevToken)
+    ).finally(() => {
       inflightRefreshRef.current = null;
     });
     inflightRefreshRef.current = run;

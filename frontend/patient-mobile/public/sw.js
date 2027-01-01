@@ -75,7 +75,8 @@ self.addEventListener('fetch', (event) => {
   if (event.request.mode === 'navigate') {
     event.respondWith(
       fetch(event.request).then(async (response) => {
-        if (response.ok) {
+        const contentType = response.headers.get('content-type') || '';
+        if (response.ok && contentType.includes('text/html')) {
           const cache = await caches.open(CACHE_NAME);
           await cache.put('/', response.clone());
         }

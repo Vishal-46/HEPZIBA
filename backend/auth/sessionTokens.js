@@ -170,6 +170,11 @@ function requestMeta(req) {
   };
 }
 
+async function pruneExpiredTokens() {
+  await pool.query('DELETE FROM revoked_access_tokens WHERE expires_at < NOW()');
+  await pool.query("DELETE FROM refresh_tokens WHERE expires_at < NOW() - INTERVAL '7 days'");
+}
+
 module.exports = {
   ACCESS_TOKEN_TTL,
   REFRESH_TOKEN_DAYS,
@@ -182,4 +187,5 @@ module.exports = {
   denylistAccessToken,
   isAccessRevoked,
   requestMeta,
+  pruneExpiredTokens,
 };

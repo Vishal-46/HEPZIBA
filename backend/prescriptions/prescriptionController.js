@@ -70,12 +70,16 @@ exports.createPrescription = async (req, res) => {
 
     // Doctor owns appointment (ownership check inside txn).
     const appQ = await client.query(
-      'SELECT id, patient_id FROM appointments WHERE id=$1 AND doctor_id=$2',
+      'SELECT id, patient_id, status FROM appointments WHERE id=$1 AND doctor_id=$2',
       [appointmentIdNum, doctor_id]
     );
     if (!appQ.rows.length) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Appointment not found or not assigned' });
+    }
+    if (String(appQ.rows[0].status || '').toLowerCase() === 'cancelled') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Cannot create a prescription for a cancelled appointment' });
     }
 
     const doctorNameQ = await client.query('SELECT name FROM users WHERE id=$1', [req.user.id]);
@@ -90,25 +94,23 @@ exports.createPrescription = async (req, res) => {
 
     const prescription = insertPrescription.rows[0];
 
-    for (const item of cleanItems) {
-      await client.query(
-        `INSERT INTO prescription_items
-        (prescription_id, medicine_name, dosage_morning, dosage_afternoon, dosage_evening, dosage_night, before_food, after_food, quantity, instructions)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [
-          prescription.id,
-          item.medicine_name,
-          item.dosage_morning,
-          item.dosage_afternoon,
-          item.dosage_evening,
-          item.dosage_night,
-          item.before_food,
-          item.after_food,
-          item.quantity,
-          item.instructions,
-        ]
-      );
-    }
+    await client.query(
+      `INSERT INTO prescription_items
+      (prescription_id, medicine_name, dosage_morning, dosage_afternoon, dosage_evening, dosage_night, before_food, after_food, quantity, instructions)
+      SELECT $1, * FROM UNNEST($2::text[], $3::boolean[], $4::boolean[], $5::boolean[], $6::boolean[], $7::boolean[], $8::boolean[], $9::int[], $10::text[])`,
+      [
+        prescription.id,
+        cleanItems.map((i) => i.medicine_name),
+        cleanItems.map((i) => i.dosage_morning),
+        cleanItems.map((i) => i.dosage_afternoon),
+        cleanItems.map((i) => i.dosage_evening),
+        cleanItems.map((i) => i.dosage_night),
+        cleanItems.map((i) => i.before_food),
+        cleanItems.map((i) => i.after_food),
+        cleanItems.map((i) => i.quantity),
+        cleanItems.map((i) => i.instructions),
+      ]
+    );
 
     await client.query('COMMIT');
 

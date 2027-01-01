@@ -3,18 +3,27 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const { Pool } = require('pg');
 const { hashPassword } = require('../utils/crypto');
 
+const connectionString = process.env.DATABASE_URL || '';
+const isLocalhost = /localhost|127\.0\.0\.1/.test(connectionString);
+const sslConfig = isLocalhost
+  ? undefined
+  : {
+      rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== '0',
+      ...(process.env.DB_SSL_CA ? { ca: process.env.DB_SSL_CA.replace(/\\n/g, '\n') } : {}),
+    };
+
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
+  connectionString,
+  ...(sslConfig ? { ssl: sslConfig } : {}),
 });
 
 async function createAdmin() {
   const args = process.argv.slice(2);
-  const name = args[0] || 'Clinic Admin';
-  const email = (args[1] || 'admin@hepzibaclinic.com').toLowerCase().trim();
-  const password = args[2] || 'Admin@12345';
+  const name = args[0] ? String(args[0]).trim() : '';
+  const email = args[1] ? String(args[1]).toLowerCase().trim() : '';
+  const password = args[2] ? String(args[2]) : '';
 
-  if (!email || !password) {
+  if (!name || !email || !password) {
     console.error('Usage: node scripts/createAdmin.js "<Name>" "<Email>" "<Password>"');
     process.exit(1);
   }
@@ -38,7 +47,6 @@ async function createAdmin() {
     console.log('  ID:      ', res.rows[0].id);
     console.log('  Name:    ', res.rows[0].name);
     console.log('  Email:   ', res.rows[0].email);
-    console.log('  Password:', password);
     console.log('  Role:    ', res.rows[0].role);
     console.log('\nYou can now log in at http://localhost:5173 with these credentials.\n');
   } catch (err) {

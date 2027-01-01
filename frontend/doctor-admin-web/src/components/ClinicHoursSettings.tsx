@@ -70,12 +70,7 @@ export default function ClinicHoursSettings() {
       }
       setStatus('Clinic hours saved to server.');
     } catch (err) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(form));
-      } catch {
-        // ignore
-      }
-      setError(`${apiErrorMessage(err, 'Could not save to server — kept locally.')}`);
+      setError(apiErrorMessage(err, 'Could not save clinic hours to server.'));
     } finally {
       setSaving(false);
     }

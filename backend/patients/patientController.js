@@ -1,5 +1,57 @@
 const pool = require('../db');
 const { maskPatientContact, maskPatientContacts, shouldRevealContact } = require('../utils/pii');
+const { normalizeCanonicalEmail } = require('../utils/email');
+const { parsePgIntId } = require('../utils/validation');
+
+function parseOptionalText(raw) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+function parseOptionalIntRange(raw, field, min, max) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return { ok: true, value: null };
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    return { ok: false, error: `${field} must be a whole number between ${min} and ${max}.` };
+  }
+  return { ok: true, value: n };
+}
+
+function parseOptionalDecimalRange(raw, field, minExclusive, maxInclusive) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return { ok: true, value: null };
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= minExclusive || n > maxInclusive) {
+    return { ok: false, error: `${field} must be between ${minExclusive} and ${maxInclusive}.` };
+  }
+  return { ok: true, value: n };
+}
+
+function parseOptionalDateOnly(raw, field = 'dob') {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return { ok: true, value: null };
+  const s = String(raw).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return { ok: false, error: `${field} must be YYYY-MM-DD.` };
+  const d = new Date(`${s}T00:00:00.000Z`);
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== s) {
+    return { ok: false, error: `${field} is not a valid calendar date.` };
+  }
+  return { ok: true, value: s };
+}
+
+function parseHttpsPhotoUrl(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return { ok: true, value: null };
+  }
+  try {
+    const parsed = new URL(String(raw).trim());
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, error: 'photo_url must be a valid https:// URL.' };
+    }
+    return { ok: true, value: parsed.toString() };
+  } catch {
+    return { ok: false, error: 'photo_url must be a valid https:// URL.' };
+  }
+}
 
 // Return the VAPID public key for Web Push (PWA) subscriptions.
 exports.getPushPublicKey = async (_req, res) => {
@@ -172,85 +224,64 @@ exports.updateMe = async (req, res) => {
     spo2,
   } = req.body || {};
 
+  const photoParsed = parseHttpsPhotoUrl(photo_url);
+  if (!photoParsed.ok) {
+    return res.status(400).json({ error: photoParsed.error });
+  }
   const cleanName = name !== undefined && name !== null ? String(name).trim() : '';
   if (name !== undefined && name !== null && !cleanName) {
     return res.status(400).json({ error: 'Name cannot be empty.' });
   }
-  const cleanEmail = email !== undefined && email !== null ? String(email).trim().toLowerCase() : '';
-  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-    return res.status(400).json({ error: 'Invalid email address.' });
+  const cleanEmail = email !== undefined && email !== null && String(email).trim() !== ''
+    ? normalizeCanonicalEmail(email)
+    : '';
+  if (cleanEmail && cleanEmail !== normalizeCanonicalEmail(req.user.email)) {
+    return res.status(400).json({
+      error: 'Email changes require password confirmation and verification via /auth/request-email-change.',
+    });
   }
-  const cleanMobile = mobile !== undefined && mobile !== null ? String(mobile).trim() : '';
+  const cleanMobile = parseOptionalText(mobile) || '';
   if (cleanMobile && !/^\d{10,15}$/.test(cleanMobile)) {
     return res.status(400).json({ error: 'Mobile must be 10-15 digits.' });
   }
-  const cleanAadhaar = aadhar_number !== undefined && aadhar_number !== null
-    ? String(aadhar_number).trim()
-    : '';
+  const cleanAadhaar = parseOptionalText(aadhar_number) || '';
   if (cleanAadhaar && !/^\d{12}$/.test(cleanAadhaar)) {
     return res.status(400).json({ error: 'Aadhar number must be 12 digits.' });
   }
-  if (spo2 !== undefined && spo2 !== null && String(spo2).trim() !== '') {
-    const n = Number(spo2);
-    if (!Number.isInteger(n) || n < 0 || n > 100) {
-      return res.status(400).json({ error: 'SpO2 must be a whole number between 0 and 100.' });
-    }
-  }
-  if (age !== undefined && age !== null && String(age).trim() !== '') {
-    const n = Number(age);
-    if (!Number.isInteger(n) || n < 0 || n > 150) {
-      return res.status(400).json({ error: 'Age must be a whole number between 0 and 150.' });
-    }
-  }
-  for (const [label, value] of [['Height', height_cm], ['Weight', weight_kg]]) {
-    if (value !== undefined && value !== null && String(value).trim() !== '') {
-      const n = Number(value);
-      if (!Number.isFinite(n) || n <= 0) {
-        return res.status(400).json({ error: `${label} must be a positive number.` });
-      }
-    }
-  }
-
-  const nullableNumber = (value) =>
-    value === undefined || value === null || String(value).trim() === '' ? null : Number(value);
+  const spo2Parsed = parseOptionalIntRange(spo2, 'SpO2', 0, 100);
+  if (!spo2Parsed.ok) return res.status(400).json({ error: spo2Parsed.error });
+  const ageParsed = parseOptionalIntRange(age, 'Age', 0, 150);
+  if (!ageParsed.ok) return res.status(400).json({ error: ageParsed.error });
+  const heightParsed = parseOptionalDecimalRange(height_cm, 'Height', 0, 999.99);
+  if (!heightParsed.ok) return res.status(400).json({ error: heightParsed.error });
+  const weightParsed = parseOptionalDecimalRange(weight_kg, 'Weight', 0, 999.99);
+  if (!weightParsed.ok) return res.status(400).json({ error: weightParsed.error });
+  const dobParsed = parseOptionalDateOnly(dob, 'dob');
+  if (!dobParsed.ok) return res.status(400).json({ error: dobParsed.error });
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    if (cleanEmail) {
-      const duplicateEmail = await client.query(
-        'SELECT id FROM users WHERE LOWER(email)=LOWER($1) AND id <> $2',
-        [cleanEmail, req.user.id]
-      );
-      if (duplicateEmail.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'Email already in use.' });
-      }
-    }
-
     if (cleanName) {
       await client.query('UPDATE users SET name=$1, updated_at=NOW() WHERE id=$2', [cleanName, req.user.id]);
-    }
-    if (cleanEmail) {
-      await client.query('UPDATE users SET email=$1, updated_at=NOW() WHERE id=$2', [cleanEmail, req.user.id]);
     }
 
     // Keep the patient row in sync. COALESCE preserves existing values when a
     // field was not supplied, so partial profile saves never erase data.
     const exists = (await client.query('SELECT 1 FROM patients WHERE user_id=$1', [req.user.id])).rowCount > 0;
     const patientValues = [
-      dob || null,
-      address !== undefined && address !== null ? String(address).trim() : null,
-      nullableNumber(age),
-      sex !== undefined && sex !== null ? String(sex).trim() : null,
+      dobParsed.value,
+      parseOptionalText(address),
+      ageParsed.value,
+      parseOptionalText(sex),
       cleanMobile || null,
-      photo_url !== undefined && photo_url !== null ? String(photo_url).trim() : null,
+      photoParsed.value,
       cleanAadhaar || null,
-      nullableNumber(height_cm),
-      nullableNumber(weight_kg),
-      bp !== undefined && bp !== null ? String(bp).trim() : null,
-      nullableNumber(spo2),
+      heightParsed.value,
+      weightParsed.value,
+      parseOptionalText(bp),
+      spo2Parsed.value,
       req.user.id,
     ];
     if (exists) {
@@ -522,44 +553,46 @@ exports.registerWalkin = async (req, res) => {
     spo2,
   } = req.body;
 
+  const photoParsed = parseHttpsPhotoUrl(photo_url);
+  if (!photoParsed.ok) {
+    return res.status(400).json({ error: photoParsed.error });
+  }
   if (!name || !String(name).trim()) {
     return res.status(400).json({ error: 'Patient name is required' });
   }
 
-  if (mobile && !/^\d{10,15}$/.test(String(mobile).trim())) {
+  const cleanMobile = parseOptionalText(mobile);
+  if (cleanMobile && !/^\d{10,15}$/.test(cleanMobile)) {
     return res.status(400).json({ error: 'Mobile must be 10-15 digits' });
   }
 
-  if (aadhar_number && !/^\d{12}$/.test(String(aadhar_number).trim())) {
+  const cleanAadhaar = parseOptionalText(aadhar_number);
+  if (cleanAadhaar && !/^\d{12}$/.test(cleanAadhaar)) {
     return res.status(400).json({ error: 'Aadhar number must be 12 digits' });
   }
 
-  if (spo2 !== undefined && spo2 !== null && spo2 !== '' && (Number(spo2) < 0 || Number(spo2) > 100)) {
-    return res.status(400).json({ error: 'SpO2 must be between 0 and 100' });
-  }
+  const spo2Parsed = parseOptionalIntRange(spo2, 'SpO2', 0, 100);
+  if (!spo2Parsed.ok) return res.status(400).json({ error: spo2Parsed.error });
 
   if (email !== undefined && email !== null && String(email).trim() !== '' &&
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
     return res.status(400).json({ error: 'Invalid email address' });
   }
 
-  if (age !== undefined && age !== null && age !== '' &&
-      (!Number.isInteger(Number(age)) || Number(age) < 0 || Number(age) > 150)) {
-    return res.status(400).json({ error: 'Age must be a whole number between 0 and 150' });
-  }
-
-  for (const [label, value] of [['Height', height_cm], ['Weight', weight_kg]]) {
-    if (value !== undefined && value !== null && value !== '' &&
-        (!Number.isFinite(Number(value)) || Number(value) <= 0)) {
-      return res.status(400).json({ error: `${label} must be a positive number` });
-    }
-  }
+  const ageParsed = parseOptionalIntRange(age, 'Age', 0, 150);
+  if (!ageParsed.ok) return res.status(400).json({ error: ageParsed.error });
+  const heightParsed = parseOptionalDecimalRange(height_cm, 'Height', 0, 999.99);
+  if (!heightParsed.ok) return res.status(400).json({ error: heightParsed.error });
+  const weightParsed = parseOptionalDecimalRange(weight_kg, 'Weight', 0, 999.99);
+  if (!weightParsed.ok) return res.status(400).json({ error: weightParsed.error });
+  const dobParsed = parseOptionalDateOnly(dob, 'dob');
+  if (!dobParsed.ok) return res.status(400).json({ error: dobParsed.error });
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    let cleanEmail = email && String(email).trim() ? String(email).trim().toLowerCase() : null;
+    let cleanEmail = email && String(email).trim() ? normalizeCanonicalEmail(email) : null;
     if (cleanEmail) {
       const dup = await client.query('SELECT id FROM users WHERE LOWER(email)=LOWER($1)', [cleanEmail]);
       if (dup.rows.length) {
@@ -605,17 +638,17 @@ exports.registerWalkin = async (req, res) => {
       [
         userId,
         patientCode,
-        dob || null,
-        address ? String(address).trim() : null,
-        age !== undefined && age !== null && age !== '' ? Number(age) : null,
-        sex ? String(sex).trim() : null,
-        mobile ? String(mobile).trim() : null,
-        photo_url ? String(photo_url).trim() : null,
-        aadhar_number ? String(aadhar_number).trim() : null,
-        height_cm !== undefined && height_cm !== null && height_cm !== '' ? Number(height_cm) : null,
-        weight_kg !== undefined && weight_kg !== null && weight_kg !== '' ? Number(weight_kg) : null,
-        bp ? String(bp).trim() : null,
-        spo2 !== undefined && spo2 !== null && spo2 !== '' ? Number(spo2) : null,
+        dobParsed.value,
+        parseOptionalText(address),
+        ageParsed.value,
+        parseOptionalText(sex),
+        cleanMobile,
+        photoParsed.value,
+        cleanAadhaar,
+        heightParsed.value,
+        weightParsed.value,
+        parseOptionalText(bp),
+        spo2Parsed.value,
       ]
     );
 
@@ -645,8 +678,8 @@ exports.registerWalkin = async (req, res) => {
 
 // Update patient by ID (Admin)
 exports.updatePatientById = async (req, res) => {
-  const patientId = Number(req.params.id);
-  if (!Number.isInteger(patientId)) return res.status(400).json({ error: 'Invalid patient ID' });
+  const patientId = parsePgIntId(req.params.id);
+  if (!patientId) return res.status(400).json({ error: 'Invalid patient ID' });
 
   const {
     name,
@@ -664,29 +697,32 @@ exports.updatePatientById = async (req, res) => {
     spo2,
   } = req.body;
 
+  const photoParsed = parseHttpsPhotoUrl(photo_url);
+  if (!photoParsed.ok) {
+    return res.status(400).json({ error: photoParsed.error });
+  }
   if (email !== undefined && email !== null && String(email).trim() !== '' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
     return res.status(400).json({ error: 'Invalid email address' });
   }
 
-  if (mobile && !/^\d{10,15}$/.test(String(mobile).trim())) {
+  const cleanMobile = parseOptionalText(mobile);
+  if (cleanMobile && !/^\d{10,15}$/.test(cleanMobile)) {
     return res.status(400).json({ error: 'Mobile must be 10-15 digits' });
   }
-  if (aadhar_number && !/^\d{12}$/.test(String(aadhar_number).trim())) {
+  const cleanAadhaar = parseOptionalText(aadhar_number);
+  if (cleanAadhaar && !/^\d{12}$/.test(cleanAadhaar)) {
     return res.status(400).json({ error: 'Aadhar number must be 12 digits' });
   }
-  if (spo2 !== undefined && spo2 !== null && spo2 !== '' && (Number(spo2) < 0 || Number(spo2) > 100)) {
-    return res.status(400).json({ error: 'SpO2 must be between 0 and 100' });
-  }
-  if (age !== undefined && age !== null && age !== '' &&
-      (!Number.isInteger(Number(age)) || Number(age) < 0 || Number(age) > 150)) {
-    return res.status(400).json({ error: 'Age must be a whole number between 0 and 150' });
-  }
-  for (const [label, value] of [['Height', height_cm], ['Weight', weight_kg]]) {
-    if (value !== undefined && value !== null && value !== '' &&
-        (!Number.isFinite(Number(value)) || Number(value) <= 0)) {
-      return res.status(400).json({ error: `${label} must be a positive number` });
-    }
-  }
+  const spo2Parsed = parseOptionalIntRange(spo2, 'SpO2', 0, 100);
+  if (!spo2Parsed.ok) return res.status(400).json({ error: spo2Parsed.error });
+  const ageParsed = parseOptionalIntRange(age, 'Age', 0, 150);
+  if (!ageParsed.ok) return res.status(400).json({ error: ageParsed.error });
+  const heightParsed = parseOptionalDecimalRange(height_cm, 'Height', 0, 999.99);
+  if (!heightParsed.ok) return res.status(400).json({ error: heightParsed.error });
+  const weightParsed = parseOptionalDecimalRange(weight_kg, 'Weight', 0, 999.99);
+  if (!weightParsed.ok) return res.status(400).json({ error: weightParsed.error });
+  const dobParsed = parseOptionalDateOnly(dob, 'dob');
+  if (!dobParsed.ok) return res.status(400).json({ error: dobParsed.error });
 
   const client = await pool.connect();
   try {
@@ -698,14 +734,15 @@ exports.updatePatientById = async (req, res) => {
     }
     const userId = pQ.rows[0].user_id;
 
-    if (name) {
-      await client.query('UPDATE users SET name=$1, updated_at=NOW() WHERE id=$2', [String(name).trim(), userId]);
+    const cleanName = parseOptionalText(name);
+    if (cleanName) {
+      await client.query('UPDATE users SET name=$1, updated_at=NOW() WHERE id=$2', [cleanName, userId]);
     }
 
     // Attach a real email later so a placeholder walk-in account can sign
     // into the app (Google with the same email, or password login).
     if (email !== undefined && email !== null && String(email).trim() !== '') {
-      const cleanEmail = String(email).trim().toLowerCase();
+      const cleanEmail = normalizeCanonicalEmail(email);
       const dup = await client.query('SELECT id FROM users WHERE LOWER(email)=LOWER($1) AND id<>$2', [cleanEmail, userId]);
       if (dup.rows.length) {
         await client.query('ROLLBACK');
@@ -729,17 +766,17 @@ exports.updatePatientById = async (req, res) => {
            spo2=COALESCE($11,spo2)
        WHERE id=$12`,
       [
-        dob || null,
-        address !== undefined ? String(address).trim() : null,
-        age !== undefined && age !== '' ? Number(age) : null,
-        sex !== undefined ? String(sex).trim() : null,
-        mobile !== undefined ? String(mobile).trim() : null,
-        photo_url !== undefined ? String(photo_url).trim() : null,
-        aadhar_number !== undefined ? String(aadhar_number).trim() : null,
-        height_cm !== undefined && height_cm !== '' ? Number(height_cm) : null,
-        weight_kg !== undefined && weight_kg !== '' ? Number(weight_kg) : null,
-        bp !== undefined ? String(bp).trim() : null,
-        spo2 !== undefined && spo2 !== '' ? Number(spo2) : null,
+        dobParsed.value,
+        parseOptionalText(address),
+        ageParsed.value,
+        parseOptionalText(sex),
+        cleanMobile,
+        photoParsed.value,
+        cleanAadhaar,
+        heightParsed.value,
+        weightParsed.value,
+        parseOptionalText(bp),
+        spo2Parsed.value,
         patientId,
       ]
     );

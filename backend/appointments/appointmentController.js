@@ -11,6 +11,23 @@ function parsePagination(req, defaultLimit = 20, maxLimit = 100) {
   return { limit, offset };
 }
 
+let hasDateTimePromise = null;
+function checkHasDateTime(client) {
+  if (!hasDateTimePromise) {
+    hasDateTimePromise = client
+      .query(
+        `SELECT 1 FROM information_schema.columns
+         WHERE table_name='appointments' AND column_name='date_time'`
+      )
+      .then((r) => r.rowCount > 0)
+      .catch((err) => {
+        hasDateTimePromise = null;
+        throw err;
+      });
+  }
+  return hasDateTimePromise;
+}
+
 // Patient books an appointment
 exports.createAppointment = async (req, res) => {
   // Backward compat: accept scheduled_at (preferred) or legacy date_time.
@@ -171,13 +188,7 @@ exports.createAppointment = async (req, res) => {
       );
       const tokenNumber = tokenQ.rows[0].next_token;
 
-      // Detect legacy date_time column once (avoids aborted-txn fallback).
-      const colQ = await client.query(
-        `SELECT column_name FROM information_schema.columns
-         WHERE table_name='appointments' AND column_name IN ('scheduled_at','date_time')`
-      );
-      const cols = new Set(colQ.rows.map((r) => r.column_name));
-      const hasDateTime = cols.has('date_time');
+      const hasDateTime = await checkHasDateTime(client);
 
       let result;
       if (hasDateTime) {

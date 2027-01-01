@@ -171,35 +171,31 @@ export default function PatientManagement({
   });
 
   const openEdit = async (p: Patient) => {
-    // The list is masked by policy. Fetch the record with the admin-only
-    // `reveal=contact` exception so the edit form is pre-filled with the
-    // stored mobile/Aadhaar instead of the masked display values.
-    let full = p;
     const pid = (p as Patient & { patient_id?: number }).patient_id ?? p.id;
+    setError('');
+    setSuccess('');
     try {
       const res = await apiClient.get<Patient>(`/patients/${pid}`, {
         params: { reveal: 'contact' },
       });
-      if (res.data) full = { ...p, ...res.data };
-    } catch {
-      // Fall back to the list row; other fields are still editable.
+      const full = { ...p, ...res.data };
+      setEditForm({
+        name: full.name ?? '',
+        email: full.email ?? '',
+        age: full.age !== undefined && full.age !== null ? String(full.age) : '',
+        sex: full.sex ?? 'Male',
+        mobile: full.mobile ?? '',
+        address: full.address ?? '',
+        aadhar_number: full.aadhar_number ?? '',
+        height_cm: full.height_cm !== undefined && full.height_cm !== null ? String(full.height_cm) : '',
+        weight_kg: full.weight_kg !== undefined && full.weight_kg !== null ? String(full.weight_kg) : '',
+        bp: full.bp ?? '',
+        spo2: full.spo2 !== undefined && full.spo2 !== null ? String(full.spo2) : '',
+      });
+      setEditing(full);
+    } catch (err) {
+      setError(apiErrorMessage(err, 'Failed to load full patient record for editing'));
     }
-    setEditForm({
-      name: full.name ?? '',
-      email: full.email ?? '',
-      age: full.age !== undefined && full.age !== null ? String(full.age) : '',
-      sex: full.sex ?? 'Male',
-      mobile: full.mobile ?? '',
-      address: full.address ?? '',
-      aadhar_number: full.aadhar_number ?? '',
-      height_cm: full.height_cm !== undefined && full.height_cm !== null ? String(full.height_cm) : '',
-      weight_kg: full.weight_kg !== undefined && full.weight_kg !== null ? String(full.weight_kg) : '',
-      bp: full.bp ?? '',
-      spo2: full.spo2 !== undefined && full.spo2 !== null ? String(full.spo2) : '',
-    });
-    setEditing(full);
-    setError('');
-    setSuccess('');
   };
 
   const handleEditSave = async (e: React.FormEvent) => {

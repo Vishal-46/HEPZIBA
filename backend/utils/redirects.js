@@ -3,6 +3,12 @@
 // in production. Expo Go / LAN HTTP redirects are development-only: leaving
 // them enabled in production lets an attacker redirect a freshly issued JWT
 // (and refresh token) to a host they control.
+function pathStartsWithSegment(targetPath, allowedPath) {
+  const base = allowedPath.endsWith('/') ? allowedPath.slice(0, -1) : allowedPath;
+  if (!base) return true;
+  return targetPath === base || targetPath.startsWith(`${base}/`);
+}
+
 function isAllowedMobileRedirect(url, options = {}) {
   if (!url || typeof url !== 'string') return false;
   const value = url.trim();
@@ -19,11 +25,22 @@ function isAllowedMobileRedirect(url, options = {}) {
     .map((entry) => entry.trim())
     .filter(Boolean);
 
-  if (allowlist.some((prefix) => value.startsWith(prefix))) return true;
+  if (allowlist.some((prefix) => {
+    try {
+      const allowed = new URL(prefix);
+      const target = new URL(value);
+      if (allowed.protocol === 'http:' || allowed.protocol === 'https:') {
+        return target.origin === allowed.origin && pathStartsWithSegment(target.pathname, allowed.pathname);
+      }
+      return value === prefix || value.startsWith(`${prefix}/`);
+    } catch {
+      return value === prefix || value.startsWith(`${prefix}/`);
+    }
+  })) return true;
   if (value.startsWith('patient-mobile://')) return true;
 
-  // Dev conveniences must not be available in production.
-  if (nodeEnv === 'production') return false;
+  // Fail closed unless explicitly running in development or test.
+  if (nodeEnv !== 'development' && nodeEnv !== 'test') return false;
 
   return (
     value.startsWith('exp://') ||

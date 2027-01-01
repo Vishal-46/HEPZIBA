@@ -10,7 +10,15 @@ const DEV_FALLBACK_URL = 'http://192.168.0.240:3000';
 
 function normalizeBaseUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
-  return trimmed || DEV_FALLBACK_URL;
+  const isDev = typeof __DEV__ !== 'undefined' && __DEV__;
+  if (!trimmed) {
+    if (isDev) return DEV_FALLBACK_URL;
+    throw new Error('EXPO_PUBLIC_API_URL must be configured for production builds.');
+  }
+  if (!isDev && !trimmed.startsWith('https://')) {
+    throw new Error('EXPO_PUBLIC_API_URL must use https:// in production builds.');
+  }
+  return trimmed;
 }
 
 // `process.env.EXPO_PUBLIC_*` is inlined by Expo at build time (works on

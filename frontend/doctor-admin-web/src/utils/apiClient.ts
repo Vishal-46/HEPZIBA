@@ -1,7 +1,10 @@
 import axios, { AxiosError } from 'axios';
 
-export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL?.trim() || 'http://localhost:3000';
+const rawBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim();
+if (import.meta.env.PROD && (!rawBaseUrl || !/^https:\/\//i.test(rawBaseUrl))) {
+  throw new Error('VITE_API_BASE_URL must be configured as an https:// URL in production.');
+}
+export const API_BASE_URL = rawBaseUrl || 'http://localhost:3000';
 
 export const TOKEN_KEY = 'hepziba.token';
 export const USER_KEY = 'hepziba.user';
@@ -62,11 +65,15 @@ class RefreshTransientError extends Error {
   }
 }
 
-async function performRefreshLocked(): Promise<string | null> {
+async function performRefreshLocked(failedToken?: string): Promise<string | null> {
   // Re-read storage inside lock so another tab that just rotated wins.
-  const tokenBefore = getStoredToken();
+  const currentToken = getStoredToken();
   const refreshToken = getStoredRefreshToken();
   if (!refreshToken) return null;
+
+  if (failedToken && currentToken && currentToken !== failedToken) {
+    return currentToken;
+  }
 
   try {
     const res = await axios.post(
@@ -78,11 +85,23 @@ async function performRefreshLocked(): Promise<string | null> {
     if (!data?.token) {
       throw new RefreshTransientError('Invalid refresh response');
     }
+    // Abort persistence if the user logged out (or another session replaced storage) while in flight.
+    if (getStoredRefreshToken() !== refreshToken) {
+      void axios
+        .post(
+          `${API_BASE_URL}/auth/logout`,
+          data.refreshToken ? { refreshToken: data.refreshToken } : {},
+          { headers: { Authorization: `Bearer ${data.token}` }, timeout: 5000 },
+        )
+        .catch(() => {});
+      return null;
+    }
     try {
       localStorage.setItem(TOKEN_KEY, data.token);
-      localStorage.setItem('token', data.token);
       if (data.refreshToken) localStorage.setItem(REFRESH_KEY, data.refreshToken);
       if (data.user) localStorage.setItem(USER_KEY, JSON.stringify(data.user));
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event(SESSION_UPDATED_EVENT));
       }
@@ -98,7 +117,7 @@ async function performRefreshLocked(): Promise<string | null> {
         // Another tab may have rotated right before us without Web Locks;
         // if storage now has a newer token, reuse it instead of logging out.
         const tokenAfter = getStoredToken();
-        if (tokenAfter && tokenAfter !== tokenBefore) return tokenAfter;
+        if (failedToken && tokenAfter && tokenAfter !== failedToken) return tokenAfter;
         return null;
       }
     }
@@ -109,16 +128,16 @@ async function performRefreshLocked(): Promise<string | null> {
 // Single-flight silent refresh: concurrent 401s share one /auth/refresh call,
 // and browser tabs serialize via Web Locks when available.
 let inflightRefresh: Promise<string | null> | null = null;
-function runRefresh(): Promise<string | null> {
+function runRefresh(failedToken?: string): Promise<string | null> {
   if (!getStoredRefreshToken()) return Promise.resolve(null);
   if (!inflightRefresh) {
     const execute = async (): Promise<string | null> => {
       if (typeof navigator !== 'undefined' && navigator.locks?.request) {
         return navigator.locks.request('hepziba-auth-refresh', async () => {
-          return performRefreshLocked();
+          return performRefreshLocked(failedToken);
         });
       }
-      return performRefreshLocked();
+      return performRefreshLocked(failedToken);
     };
     inflightRefresh = execute().finally(() => {
       inflightRefresh = null;

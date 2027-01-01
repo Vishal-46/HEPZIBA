@@ -44,11 +44,46 @@ export default function AdminPanel() {
   const [restockQty, setRestockQty] = useState('10');
   // billing picker
   const [billQuery, setBillQuery] = useState('');
-  const [billPatientId, setBillPatientId] = useState<number | null>(null);
+  const [selectedBillPatient, setSelectedBillPatient] = useState<{
+    patient_id: number;
+    name: string;
+    patient_code?: string | null;
+    mobile?: string | null;
+  } | null>(null);
+  const [billResults, setBillResults] = useState<Patient[]>([]);
+  const billSearchSeq = useRef(0);
   const [billApptId, setBillApptId] = useState('');
-  const [billLines, setBillLines] = useState([{ medicine_name: '', quantity: '1', mrp: '' }]);
+  const [billLines, setBillLines] = useState<Array<{ medicine_name: string; quantity: string; mrp: string; unit?: string }>>([
+    { medicine_name: '', quantity: '1', mrp: '', unit: 'pcs' },
+  ]);
   const [linePick, setLinePick] = useState<number | null>(null);
   const [docFee, setDocFee] = useState('');
+  const errorRef = useRef<HTMLParagraphElement | null>(null);
+
+  useEffect(() => {
+    if (error) errorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [error]);
+
+  useEffect(() => {
+    const q = billQuery.trim();
+    if (!q || selectedBillPatient) {
+      return;
+    }
+    const seq = ++billSearchSeq.current;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await apiClient.get<Patient[]>('/patients', {
+          params: { q, limit: 10, reveal: 'contact' },
+        });
+        if (seq === billSearchSeq.current) {
+          setBillResults(Array.isArray(res.data) ? res.data : []);
+        }
+      } catch {
+        if (seq === billSearchSeq.current) setBillResults([]);
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [billQuery, selectedBillPatient]);
   // walk-in booking + EHR viewer + action feedback
   const [bookingPatient, setBookingPatient] = useState<Patient | null>(null);
   const [ehrPatient, setEhrPatient] = useState<Patient | null>(null);
@@ -97,17 +132,12 @@ export default function AdminPanel() {
 
   const ACCEPT_DEFAULT =
     'Your request is accepted. Please be at the clinic 10 minutes before your scheduled time.';
+  const DECLINE_DEFAULT =
+    'Your visit request could not be accommodated at this time. Please contact the clinic for another slot.';
 
-  // Prefill the message box with the default accept text for pending visits.
-  // Derived at render time (not copied into state by an effect) so it stays in
-  // sync without cascading renders.
   const messageFor = (appointment: Appointment) =>
     msgDrafts[appointment.id] ??
-    (typeof appointment.notes === 'string' && appointment.notes
-      ? appointment.notes
-      : appointment.status === 'pending'
-        ? ACCEPT_DEFAULT
-        : '');
+    (typeof appointment.notes === 'string' && appointment.notes ? appointment.notes : '');
 
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
@@ -170,14 +200,17 @@ export default function AdminPanel() {
     });
   }, [inventory, invQuery, lowOnly]);
 
-  const billPatient = patients.find((p) => p.patient_id === billPatientId) ?? null;
+  const billPatientId = selectedBillPatient?.patient_id ?? null;
+  const billPatient = selectedBillPatient;
   const billMatches = useMemo(() => {
-    const q = billQuery.trim().toLowerCase();
-    if (!q) return [];
+    const q = billQuery.trim();
+    if (!q || selectedBillPatient) return [];
+    if (billResults.length > 0) return billResults.slice(0, 8);
+    const ql = q.toLowerCase();
     return patients
-      .filter((p) => [p.name, p.patient_code, p.mobile, p.email].join(' ').toLowerCase().includes(q))
+      .filter((p) => [p.name, p.patient_code, p.mobile, p.email].join(' ').toLowerCase().includes(ql))
       .slice(0, 6);
-  }, [billQuery, patients]);
+  }, [billQuery, billResults, patients, selectedBillPatient]);
   const patientAppts = useMemo(
     () => (billPatientId ? appointments.filter((a) => Number(a.patient_id) === billPatientId) : []),
     [appointments, billPatientId],
@@ -218,7 +251,7 @@ export default function AdminPanel() {
       </aside>
 
       <div className="adminMain">
-        {error && <p className="errorText" role="alert">{error}</p>}
+        {error && <p ref={errorRef} className="errorText" role="alert">{error}</p>}
         {loading && <LoadingState message="Loading clinic data…" />}
 
         {!loading && view === 'queue' && (
@@ -310,14 +343,16 @@ export default function AdminPanel() {
                             <button className="acceptBtn" disabled={!!busy}
                               onClick={() => {
                                 setNewIds((prev) => prev.filter((id) => id !== a.id));
-                                run(`accept-${a.id}`, () => updateAppointment(a.id, { status: 'confirmed', notes: messageFor(a) || undefined }));
+                                const note = messageFor(a).trim() || ACCEPT_DEFAULT;
+                                run(`accept-${a.id}`, () => updateAppointment(a.id, { status: 'confirmed', notes: note }));
                               }}>
                               Accept
                             </button>
                             <button className="declineBtn" disabled={!!busy}
                               onClick={() => {
                                 setNewIds((prev) => prev.filter((id) => id !== a.id));
-                                run(`decline-${a.id}`, () => updateAppointment(a.id, { status: 'cancelled', notes: messageFor(a) || undefined }));
+                                const note = messageFor(a).trim() || DECLINE_DEFAULT;
+                                run(`decline-${a.id}`, () => updateAppointment(a.id, { status: 'cancelled', notes: note }));
                               }}>
                               Decline
                             </button>
@@ -438,8 +473,9 @@ export default function AdminPanel() {
             {acctTab === 'patients' ? (
               <PatientManagement
                 onSelectPatientForBilling={(p) => {
+                  const pid = p.patient_id ?? p.id;
                   setView('billing');
-                  setBillPatientId(p.patient_id ?? p.id ?? null);
+                  setSelectedBillPatient(pid ? { patient_id: pid, name: p.name, patient_code: p.patient_code, mobile: p.mobile } : null);
                   setBillQuery('');
                   setBillApptId('');
                   setNotice('');
@@ -447,25 +483,27 @@ export default function AdminPanel() {
                 onSelectPatientForAppointment={(p) => setBookingPatient(p)}
                 onViewEHR={(p) => setEhrPatient(p)}
               />
-            ) : acctRows.length === 0 ? (
-              <EmptyState message="No accounts in this group yet." />
             ) : (
               <>
-                {(acctRows as Array<Record<string, unknown>>).map((r, idx) => {
-                  const u = r as unknown as { id: number; name: string; email?: string; role: string; active?: boolean };
-                  return (
-                    <div key={u.id ?? idx} className="acctRow">
-                      <div className="who">
-                        <strong>{u.name}<span className={`roleTag ${u.role}`}>{u.role}</span></strong>
-                        <span>{u.email}{u.active === false ? ' · deactivated' : ''}</span>
+                {acctRows.length === 0 ? (
+                  <EmptyState message="No accounts in this group in the loaded batch." />
+                ) : (
+                  (acctRows as Array<Record<string, unknown>>).map((r, idx) => {
+                    const u = r as unknown as { id: number; name: string; email?: string; role: string; active?: boolean };
+                    return (
+                      <div key={u.id ?? idx} className="acctRow">
+                        <div className="who">
+                          <strong>{u.name}<span className={`roleTag ${u.role}`}>{u.role}</span></strong>
+                          <span>{u.email}{u.active === false ? ' · deactivated' : ''}</span>
+                        </div>
+                        <button className="ghostBtn" disabled={!!busy}
+                          onClick={() => run(`u-${u.id}`, () => toggleUserActive(u.id, !(u.active !== false)))}>
+                          {u.active === false ? 'Reactivate' : 'Deactivate'}
+                        </button>
                       </div>
-                      <button className="ghostBtn" disabled={!!busy}
-                        onClick={() => run(`u-${u.id}`, () => toggleUserActive(u.id, !(u.active !== false)))}>
-                        {u.active === false ? 'Reactivate' : 'Deactivate'}
-                      </button>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
                 {hasMore.users && (
                   <div style={{ marginTop: 12, textAlign: 'center' }}>
                     <button
@@ -561,11 +599,11 @@ export default function AdminPanel() {
                         </span>
                       </div>
                       <div className="stepper" aria-label={`${i.name} stock`}>
-                        <button disabled={!!busy} aria-label="Decrease stock"
+                        <button disabled={!!busy || i.stock <= 0} aria-label="Decrease stock"
                           onClick={() => run(`inv-${i.id}-dec`, () => updateInventoryItem(i.id, { stock: Math.max(0, i.stock - 1) }))}>−</button>
                         <strong>{i.stock}</strong>
                         <button disabled={!!busy} aria-label="Increase stock"
-                          onClick={() => run(`inv-${i.id}-inc`, () => updateInventoryItem(i.id, { stock: i.stock + 1 }))}>+</button>
+                          onClick={() => run(`inv-${i.id}-inc`, () => updateInventoryItem(i.id, { restock: 1 }))}>+</button>
                       </div>
                     </div>
                   ))}
@@ -599,9 +637,14 @@ export default function AdminPanel() {
                 <button className="primaryBtn" disabled={busy === 'inv-add'}
                   onClick={() => run('inv-add', async () => {
                     if (!newItem.name.trim()) throw new Error('Item needs a name.');
+                    const rawStock = newItem.stock.trim();
+                    const parsedStock = rawStock === '' ? 0 : Number(rawStock);
+                    if (!Number.isInteger(parsedStock) || parsedStock < 0) {
+                      throw new Error('Opening stock must be a whole number (0 or more).');
+                    }
                     await createInventoryItem({
                       name: newItem.name.trim(),
-                      stock: Number(newItem.stock) || 0,
+                      stock: parsedStock,
                       unit: newItem.unit,
                       mrp: newItem.mrp.trim() || undefined,
                       expiry_date: newItem.expiry || undefined,
@@ -621,28 +664,39 @@ export default function AdminPanel() {
             <p className="muted">Search and pick the patient — no manual ids. Invoices issued: {invoices.length}.</p>
             <div style={{ marginTop: 12 }}>
               <label>Patient
-                <input placeholder="Type name, code (HEP-XXXXX) or mobile…" value={billPatientId ? `${billPatient?.name ?? ''} · ${billPatient?.patient_code ?? ''}` : billQuery}
-                  onChange={(e) => { setBillQuery(e.target.value); setBillPatientId(null); }} aria-label="Find patient" />
+                <input placeholder="Type name, code (HEP-XXXXX) or mobile…" value={billPatient ? `${billPatient.name ?? ''} · ${billPatient.patient_code ?? ''}` : billQuery}
+                  onChange={(e) => { setBillQuery(e.target.value); setSelectedBillPatient(null); }} aria-label="Find patient" />
               </label>
               {!billPatientId && billMatches.length > 0 && (
                 <div className="pickList" role="listbox" aria-label="Matching patients">
-                  {billMatches.map((p) => (
-                    <button key={p.patient_id ?? p.user_id} className="pickItem" role="option" aria-selected="false"
-                      onClick={() => { setBillPatientId(p.patient_id); setBillQuery(''); setBillApptId(''); }}>
-                      <span className="pickCheck">✓</span>
-                      <span>
-                        <span className="pickMain">{p.name}</span><br />
-                        <span className="pickSub">{p.patient_code ?? 'no code'} · {p.mobile ?? 'no mobile'} · chart #{p.patient_id ?? '—'}</span>
-                      </span>
-                    </button>
-                  ))}
+                  {billMatches.map((p) => {
+                    const pid = Number((p as Patient & { patient_id?: number; id?: number }).patient_id ?? (p as { id?: number }).id) || 0;
+                    const pName = String(p.name ?? '');
+                    const pCode = typeof p.patient_code === 'string' ? p.patient_code : null;
+                    const pMobile = typeof p.mobile === 'string' ? p.mobile : null;
+                    return (
+                      <button key={pid || Number(p.user_id) || pName} className="pickItem" role="option" aria-selected="false"
+                        onClick={() => {
+                          if (!pid) return;
+                          setSelectedBillPatient({ patient_id: pid, name: pName, patient_code: pCode, mobile: pMobile });
+                          setBillQuery('');
+                          setBillApptId('');
+                        }}>
+                        <span className="pickCheck">✓</span>
+                        <span>
+                          <span className="pickMain">{pName}</span><br />
+                          <span className="pickSub">{pCode ?? 'no code'} · {pMobile ?? 'no mobile'} · chart #{pid || '—'}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
               {billPatient && (
                 <p style={{ marginTop: 8 }}>
                   <span className="chosenChip">
                     {billPatient.name} · {billPatient.patient_code}
-                    <button onClick={() => setBillPatientId(null)}>change</button>
+                    <button onClick={() => setSelectedBillPatient(null)}>change</button>
                   </span>
                 </p>
               )}
@@ -700,7 +754,7 @@ export default function AdminPanel() {
                             <button key={m.id} className={`pickItem ${isSel ? 'selected' : ''}`} role="option" aria-selected={isSel}
                               onClick={() => {
                                 setBillLines((p) => p.map((r, i) => (i === idx
-                                  ? { ...r, medicine_name: m.name, mrp: m.mrp ? String(m.mrp) : r.mrp }
+                                  ? { ...r, medicine_name: m.name, mrp: m.mrp ? String(m.mrp) : r.mrp, unit: m.unit || 'pcs' }
                                   : r)));
                                 setLinePick(null);
                               }}>
@@ -724,7 +778,7 @@ export default function AdminPanel() {
                 );
               })}
               <div className="formRow">
-                <button className="ghostBtn" onClick={() => setBillLines((p) => [...p, { medicine_name: '', quantity: '1', mrp: '' }])}>+ Add line</button>
+                <button className="ghostBtn" onClick={() => setBillLines((p) => [...p, { medicine_name: '', quantity: '1', mrp: '', unit: 'pcs' }])}>+ Add line</button>
                 <label className="fieldLabel">Doctor charge ₹
                   <input placeholder="e.g. 300" aria-label="Doctor charge" inputMode="decimal" value={docFee}
                     onChange={(e) => setDocFee(e.target.value)} style={{ maxWidth: 110 }} />
@@ -733,21 +787,33 @@ export default function AdminPanel() {
                 <button className="primaryBtn" disabled={busy === 'bill-create' || !billPatientId}
                   onClick={() => run('bill-create', async () => {
                     if (!billPatient) throw new Error('Pick a patient from the search list first.');
-                    const items = billLines.map((l) => ({ medicine_name: l.medicine_name.trim(), quantity: Number(l.quantity) || 1, mrp: l.mrp.trim(), unit: 'strip' }));
-                    if (items.some((x) => !x.medicine_name || !x.mrp)) throw new Error('Every line needs a name and MRP.');
+                    const items = billLines.map((l, idx) => {
+                      const qty = Number(l.quantity);
+                      if (!l.medicine_name.trim() || !l.mrp.trim()) {
+                        throw new Error(`Line ${idx + 1} needs a medicine name and MRP.`);
+                      }
+                      if (!Number.isInteger(qty) || qty < 1) {
+                        throw new Error(`Line ${idx + 1} quantity must be a whole number of 1 or more.`);
+                      }
+                      const mrpNum = Number(l.mrp);
+                      if (!Number.isFinite(mrpNum) || mrpNum < 0) {
+                        throw new Error(`Line ${idx + 1} MRP must be a non-negative amount.`);
+                      }
+                      return { medicine_name: l.medicine_name.trim(), quantity: qty, mrp: l.mrp.trim(), unit: l.unit || 'pcs' };
+                    });
                     const selectedAppt = billApptId
                       ? patientAppts.find((a) => a.id === Number(billApptId))
                       : undefined;
                     await createInvoice({
-                      patient_id: billPatient.patient_id as number,
+                      patient_id: billPatient.patient_id,
                       patient_code: billPatient.patient_code ?? undefined,
                       appointment_id: billApptId ? Number(billApptId) : null,
                       doctor_name: typeof selectedAppt?.doctor_name === 'string' && selectedAppt.doctor_name ? selectedAppt.doctor_name : undefined,
                       doctor_fee: docFee.trim() || undefined,
                       items,
                     } as never);
-                    setBillPatientId(null); setBillQuery(''); setBillApptId(''); setDocFee('');
-                    setBillLines([{ medicine_name: '', quantity: '1', mrp: '' }]);
+                    setSelectedBillPatient(null); setBillQuery(''); setBillApptId(''); setDocFee('');
+                    setBillLines([{ medicine_name: '', quantity: '1', mrp: '', unit: 'pcs' }]);
                   })}>
                   {busy === 'bill-create' ? 'Creating…' : 'Create invoice'}
                 </button>

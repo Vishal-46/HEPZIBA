@@ -72,6 +72,8 @@ function getSmtpTransporter() {
       host: process.env.SMTP_HOST,
       port: process.env.SMTP_PORT,
       auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+      disableFileAccess: true,
+      disableUrlAccess: true,
       connectionTimeout: 10000,
       greetingTimeout: 10000,
       socketTimeout: 15000,
@@ -86,19 +88,14 @@ function getEtherealTransporter() {
   if (!etherealTransporterPromise) {
     etherealTransporterPromise = (async () => {
       const testAccount = await nodemailer.createTestAccount();
-      console.log('----------------------');
-      console.log('Ethereal SMTP created for you!');
-      console.log('SMTP_USER=' + testAccount.user);
-      console.log('SMTP_PASS=' + testAccount.pass);
-      console.log('Login Ethereal: https://ethereal.email/login/');
-      console.log('----------------------');
-
       // Port 465 (implicit SSL) is less commonly filtered than 587 (STARTTLS).
       return nodemailer.createTransport({
         host: testAccount.smtp.host,
         port: 465,
         secure: true,
         auth: { user: testAccount.user, pass: testAccount.pass },
+        disableFileAccess: true,
+        disableUrlAccess: true,
         connectionTimeout: 10000,
         greetingTimeout: 10000,
         socketTimeout: 15000,
@@ -108,11 +105,9 @@ function getEtherealTransporter() {
   return etherealTransporterPromise;
 }
 
-function logDevCode(to, subject, text) {
-  if (process.env.NODE_ENV === 'production') return;
-  const match = String(text || '').match(/\b\d{4,8}\b/);
-  if (match) {
-    console.log(`[dev] email code for ${to}: ${match[0]} (valid 15 min)`);
+function logDevPreviewUrl(info) {
+  if (process.env.NODE_ENV === 'development' && process.env.DEBUG_MAIL === '1' && nodemailer.getTestMessageUrl) {
+    console.log('Ethereal preview URL:', nodemailer.getTestMessageUrl(info));
   }
 }
 
@@ -146,7 +141,6 @@ module.exports = {
         text,
         html,
       });
-      logDevCode(to, subject, text);
       return info;
     }
 
@@ -160,18 +154,11 @@ module.exports = {
         text,
         html,
       });
-      if (nodemailer.getTestMessageUrl) {
-        console.log('\n--- Ethereal preview: ' + nodemailer.getTestMessageUrl(info));
-      }
-      logDevCode(to, subject, text);
+      logDevPreviewUrl(info);
       return info;
     } catch (err) {
-      // Dev networks often block outbound SMTP entirely. Log the body so
-      // local testing can continue offline, then rethrow so the controller
-      // returns its standard mailSent:false / dev-code response.
-      if (process.env.NODE_ENV !== 'production') {
-        console.log(`[dev] Ethereal send failed (${err && err.message}). Email to ${to} subject "${subject}":\n${text || ''}`);
-        logDevCode(to, subject, text);
+      if (process.env.NODE_ENV === 'development') {
+        console.warn(`[dev] Ethereal send failed (${err && err.message}) for ${to} subject "${subject}"`);
       }
       throw err;
     }

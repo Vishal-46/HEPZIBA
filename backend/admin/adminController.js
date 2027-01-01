@@ -47,8 +47,12 @@ exports.listUsers = async (req, res) => {
 };
 // GET /admin/users/:id
 exports.getUser = async (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId < 1) {
+    return res.status(400).json({ error: 'Invalid user id' });
+  }
   try {
-    const q = await pool.query('SELECT id, name, email, role, email_verified, created_at FROM users WHERE id=$1', [req.params.id]);
+    const q = await pool.query('SELECT id, name, email, role, email_verified, created_at FROM users WHERE id=$1', [userId]);
     if (!q.rows.length) return res.status(404).json({ error: 'User not found' });
     res.json(q.rows[0]);
   } catch (e) {
@@ -65,7 +69,8 @@ exports.updateUser = async (req, res) => {
   if (name !== undefined && name !== null && !cleanName) {
     return res.status(400).json({ error: 'Name cannot be empty.' });
   }
-  const cleanEmail = email !== undefined && email !== null ? String(email).trim().toLowerCase() : '';
+  const { normalizeCanonicalEmail } = require('../utils/email');
+  const cleanEmail = email !== undefined && email !== null ? normalizeCanonicalEmail(email) : '';
   if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     return res.status(400).json({ error: 'Invalid email address.' });
   }
@@ -96,10 +101,13 @@ exports.updateUser = async (req, res) => {
       }
     }
 
-    if (active === false) {
+    const demotingAdmin = existing.role === 'admin' && Boolean(nextRole) && nextRole !== 'admin';
+    const deactivating = active === false;
+
+    if (deactivating || demotingAdmin) {
       if (userId === req.user.id) {
         await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'You cannot deactivate your own account.' });
+        return res.status(400).json({ error: 'You cannot deactivate or demote your own account.' });
       }
       if (existing.role === 'admin') {
         const admins = await client.query(
@@ -148,6 +156,14 @@ exports.updateUser = async (req, res) => {
       values
     );
 
+    if (deactivating || (nextRole && nextRole !== existing.role)) {
+      await client.query(
+        `UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW())
+          WHERE user_id = $1 AND revoked_at IS NULL`,
+        [userId]
+      );
+    }
+
     await client.query('COMMIT');
     res.json({ message: 'User updated', user: q.rows[0] });
   } catch (e) {
@@ -181,6 +197,11 @@ exports.deleteUser = async (req, res) => {
       }
     }
     await pool.query('UPDATE users SET active=FALSE, updated_at=NOW() WHERE id=$1', [userId]);
+    await pool.query(
+      `UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW())
+        WHERE user_id = $1 AND revoked_at IS NULL`,
+      [userId]
+    );
     res.json({ message: 'User deactivated' });
   } catch (e) {
     console.error(e);

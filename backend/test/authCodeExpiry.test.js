@@ -12,6 +12,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+if (!process.env.JWT_SECRET) process.env.JWT_SECRET = 'test-secret-for-auth-code-expiry';
+
+function hashOtp(email, purpose, code) {
+  return crypto.createHmac('sha256', process.env.JWT_SECRET).update(`${purpose}:${email}:${code}`).digest('hex');
+}
 
 const dbPath = require.resolve('../db');
 const cryptoPath = require.resolve('../utils/crypto');
@@ -23,7 +30,7 @@ let nextRows = [];
 const fakePool = {
   query: async (sql, params) => {
     queries.push({ sql, params });
-    if (/FROM users WHERE email=\$1/.test(sql)) return { rows: nextRows, rowCount: nextRows.length };
+    if (/WHERE email\s*=\s*\$1/i.test(sql)) return { rows: nextRows, rowCount: nextRows.length };
     return { rows: [], rowCount: 1 };
   },
   connect: async () => {
@@ -69,7 +76,8 @@ test.beforeEach(() => {
 test('reset password accepts a fresh code even when the stored TIMESTAMP parses as past', async () => {
   nextRows = [{
     id: 7,
-    reset_code: '123456',
+    reset_code: hashOtp('patient@example.test', 'reset', '123456'),
+    reset_attempts: 1,
     code_valid: true,
     // Simulates pg parsing a UTC timestamp in a UTC+5:30 Node process.
     reset_code_expires_at: new Date('2000-01-01T00:00:00Z'),
@@ -85,7 +93,7 @@ test('reset password accepts a fresh code even when the stored TIMESTAMP parses 
 });
 
 test('reset password still rejects an expired or mismatched code', async () => {
-  nextRows = [{ id: 7, reset_code: '123456', code_valid: false }];
+  nextRows = [{ id: 7, reset_code: hashOtp('patient@example.test', 'reset', '123456'), reset_attempts: 1, code_valid: false }];
   let res = makeRes();
   await ctrl.resetPassword(
     { body: { email: 'patient@example.test', code: '123456', newPassword: 'longenough' } },
@@ -93,7 +101,7 @@ test('reset password still rejects an expired or mismatched code', async () => {
   );
   assert.equal(res.statusCode, 400);
 
-  nextRows = [{ id: 7, reset_code: '123456', code_valid: true }];
+  nextRows = [{ id: 7, reset_code: hashOtp('patient@example.test', 'reset', '123456'), reset_attempts: 1, code_valid: true }];
   res = makeRes();
   await ctrl.resetPassword(
     { body: { email: 'patient@example.test', code: '000000', newPassword: 'longenough' } },
@@ -105,7 +113,8 @@ test('reset password still rejects an expired or mismatched code', async () => {
 test('email verification accepts a fresh code even when the stored TIMESTAMP parses as past', async () => {
   nextRows = [{
     id: 7,
-    verification_code: '654321',
+    verification_code: hashOtp('patient@example.test', 'verify', '654321'),
+    verification_attempts: 1,
     email_verified: false,
     code_valid: true,
     verification_code_expires_at: new Date('2000-01-01T00:00:00Z'),
@@ -118,12 +127,12 @@ test('email verification accepts a fresh code even when the stored TIMESTAMP par
 });
 
 test('email verification still rejects an expired or mismatched code', async () => {
-  nextRows = [{ id: 7, verification_code: '654321', email_verified: false, code_valid: false }];
+  nextRows = [{ id: 7, verification_code: hashOtp('patient@example.test', 'verify', '654321'), verification_attempts: 1, email_verified: false, code_valid: false }];
   let res = makeRes();
   await ctrl.verifyEmail({ body: { email: 'patient@example.test', code: '654321' } }, res);
   assert.equal(res.statusCode, 400);
 
-  nextRows = [{ id: 7, verification_code: '654321', email_verified: false, code_valid: true }];
+  nextRows = [{ id: 7, verification_code: hashOtp('patient@example.test', 'verify', '654321'), verification_attempts: 1, email_verified: false, code_valid: true }];
   res = makeRes();
   await ctrl.verifyEmail({ body: { email: 'patient@example.test', code: '111111' } }, res);
   assert.equal(res.statusCode, 400);

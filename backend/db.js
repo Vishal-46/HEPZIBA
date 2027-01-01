@@ -29,13 +29,24 @@ const isLocalhost = /localhost|127\.0\.0\.1/.test(connectionString);
 // Startup verification below still enforces the invariant.
 const utcOptionsDisabled = process.env.DB_DISABLE_UTC_OPTIONS === '1';
 
+const sslConfig = isLocalhost
+  ? undefined
+  : {
+      rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== '0',
+      ...(process.env.DB_SSL_CA ? { ca: process.env.DB_SSL_CA.replace(/\\n/g, '\n') } : {}),
+    };
+
 const pool = new Pool({
   connectionString,
   max: process.env.DB_POOL_MAX ? Number(process.env.DB_POOL_MAX) : 1,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,
   ...(utcOptionsDisabled ? {} : { options: '-c timezone=UTC' }),
-  ...(isLocalhost ? {} : { ssl: { rejectUnauthorized: false } }),
+  ...(sslConfig ? { ssl: sslConfig } : {}),
+});
+
+pool.on('error', (err) => {
+  console.error('[db] Unexpected idle client error:', err.message);
 });
 
 /**
@@ -80,6 +91,12 @@ async function verifyUtcSession() {
 const ensureStatements = [
   `ALTER TABLE appointments ADD COLUMN IF NOT EXISTS notes TEXT`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_attempts INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_attempts INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_email TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_email_code TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_email_expires_at TIMESTAMP`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_email_attempts INTEGER NOT NULL DEFAULT 0`,
   `CREATE TABLE IF NOT EXISTS patient_push_tokens (
     id BIGSERIAL PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -203,7 +220,10 @@ function schemaStrictEnabled() {
 //   2. run the compatibility DDL (best effort, failures collected);
 //   3. verify the objects the controllers need actually exist.
 // `pool.ready` resolves only when the API is safe to serve traffic.
-const ready = (async () => {
+let readyPromise = null;
+let readyResult = null;
+
+async function runStartupValidation() {
   let utcZone = null;
   try {
     utcZone = await verifyUtcSession();
@@ -212,13 +232,17 @@ const ready = (async () => {
     console.error(`[db] WARNING: UTC session check failed (DB_REQUIRE_UTC=0): ${err.message}`);
   }
 
+  const autoEnsure = process.env.DB_AUTO_ENSURE === '1' ||
+    (process.env.DB_AUTO_ENSURE !== '0' && process.env.NODE_ENV !== 'production');
   const ensureFailures = [];
-  for (let i = 0; i < ensureStatements.length; i += 1) {
-    try {
-      await pool.query(ensureStatements[i]);
-    } catch (err) {
-      ensureFailures.push({ index: i + 1, message: err?.message || String(err) });
-      console.warn(`Schema ensure statement ${i + 1} skipped:`, err?.message);
+  if (autoEnsure) {
+    for (let i = 0; i < ensureStatements.length; i += 1) {
+      try {
+        await pool.query(ensureStatements[i]);
+      } catch (err) {
+        ensureFailures.push({ index: i + 1, message: err?.message || String(err) });
+        console.warn(`Schema ensure statement ${i + 1} skipped:`, err?.message);
+      }
     }
   }
 
@@ -230,13 +254,28 @@ const ready = (async () => {
   }
 
   return { utcZone, ensureFailures, schema };
-})();
+}
 
-// Exposed so index.js / app.js can gate startup and requests on validation.
-pool.ready = ready;
-ready.catch((err) => {
-  console.error(`[db] Startup validation failed: ${err.message}`);
-  process.exitCode = 1;
+function ensureReady() {
+  if (readyResult) return Promise.resolve(readyResult);
+  if (!readyPromise) {
+    readyPromise = runStartupValidation()
+      .then((res) => {
+        readyResult = res;
+        return res;
+      })
+      .catch((err) => {
+        readyPromise = null;
+        throw err;
+      });
+  }
+  return readyPromise;
+}
+
+pool.ensureReady = ensureReady;
+Object.defineProperty(pool, 'ready', {
+  enumerable: true,
+  get: () => ensureReady(),
 });
 
 module.exports = pool;

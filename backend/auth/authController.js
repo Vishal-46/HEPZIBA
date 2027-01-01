@@ -7,6 +7,46 @@ const { sendMail } = require('../mailer/mailer');
 const { verificationEmail, passwordResetEmail } = require('../mailer/templates');
 const { generateUniquePatientCode } = require('../utils/patientCode');
 const { isAllowedMobileRedirect } = require('../utils/redirects');
+const { normalizeCanonicalEmail } = require('../utils/email');
+const { canonicalizePushToken } = require('../utils/push');
+
+const VALID_GOOGLE_ISSUERS = new Set(['https://accounts.google.com', 'accounts.google.com']);
+const MAX_OTP_ATTEMPTS = 5;
+
+function hashOtp(email, purpose, code) {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) throw new Error('JWT_SECRET is not configured');
+  return crypto.createHmac('sha256', secret).update(`${purpose}:${email}:${code}`).digest('hex');
+}
+
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (!/^[0-9a-f]{64}$/i.test(a) || !/^[0-9a-f]{64}$/i.test(b)) return false;
+  const bufA = Buffer.from(a, 'hex');
+  const bufB = Buffer.from(b, 'hex');
+  if (bufA.length !== 32 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function parseCookies(req) {
+  const out = {};
+  const header = req.headers?.cookie || '';
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const key = part.slice(0, idx).trim();
+      const rawVal = part.slice(idx + 1).trim();
+      out[key] = (() => {
+        try {
+          return decodeURIComponent(rawVal);
+        } catch {
+          return '';
+        }
+      })();
+    }
+  }
+  return out;
+}
 
 // True when a 23505 unique violation concerns patients.patient_code.
 // Inspects the constraint/detail when the driver provides them; a bare
@@ -39,7 +79,7 @@ function signToken(user) {
 
 function fetchJson(url) {
   return new Promise((resolve, reject) => {
-    https.get(url, (res) => {
+    const req = https.get(url, { timeout: 10_000 }, (res) => {
       let data = '';
       res.on('data', (chunk) => { data += chunk; });
       res.on('end', () => {
@@ -49,22 +89,13 @@ function fetchJson(url) {
           reject(error);
         }
       });
-    }).on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('Google token verification timed out')));
+    req.on('error', reject);
   });
 }
 
 async function verifyGoogleIdToken(idToken) {
-  const payload = await fetchJson(
-    `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
-  );
-
-  if (!payload || payload.error) {
-    throw new Error(payload?.error_description || 'Invalid Google token');
-  }
-
-  // The id_token audience equals the client ID of the platform that signed
-  // in (web/android/ios/expo), so accept any configured ID. Empty list =
-  // accept any Google-verified token (dev only; set IDs in production).
   const googleAudiences = [
     process.env.GOOGLE_CLIENT_ID,
     process.env.GOOGLE_ANDROID_CLIENT_ID,
@@ -73,7 +104,24 @@ async function verifyGoogleIdToken(idToken) {
   ]
     .map((s) => (s || '').trim())
     .filter(Boolean);
-  if (googleAudiences.length && !googleAudiences.includes(payload.aud)) {
+
+  if (googleAudiences.length === 0) {
+    const err = new Error('Google OAuth audience is not configured.');
+    err.status = 500;
+    throw err;
+  }
+
+  const payload = await fetchJson(
+    `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+  );
+
+  if (!payload || payload.error) {
+    throw new Error(payload?.error_description || 'Invalid Google token');
+  }
+  if (!VALID_GOOGLE_ISSUERS.has(payload.iss)) {
+    throw new Error('Google token issuer mismatch');
+  }
+  if (!googleAudiences.includes(payload.aud)) {
     throw new Error('Google token audience mismatch');
   }
 
@@ -90,7 +138,7 @@ exports.registerPatient = async (req, res) => {
   if (!name || !email || !password)
     return res.status(400).json({ error: 'Missing required field.' });
 
-  const normalizedEmail = String(email).trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(email);
 
   const client = await pool.connect();
   try {
@@ -103,11 +151,12 @@ exports.registerPatient = async (req, res) => {
 
     const hash = await hashPassword(password);
     const code = generateCode();
+    const codeHash = hashOtp(normalizedEmail, 'verify', code);
     const inserted = await client.query(`
-      INSERT INTO users (name, email, password, role, email_verified, verification_code, verification_code_expires_at)
-      VALUES ($1,$2,$3,'patient',FALSE,$4,NOW() + INTERVAL '15 minutes')
+      INSERT INTO users (name, email, password, role, email_verified, verification_code, verification_code_expires_at, verification_attempts)
+      VALUES ($1,$2,$3,'patient',FALSE,$4,NOW() + INTERVAL '15 minutes',0)
       RETURNING id
-    `, [name, normalizedEmail, hash, code]);
+    `, [name, normalizedEmail, hash, codeHash]);
 
     const userId = inserted.rows[0].id;
     // Random non-sequential code; pre-checked for uniqueness via the txn client
@@ -156,9 +205,6 @@ exports.registerPatient = async (req, res) => {
       });
     } catch (mailErr) {
       console.error('registerPatient mailer failure:', mailErr.message);
-      if (process.env.NODE_ENV !== 'production') {
-        console.log(`[dev] verification code for ${normalizedEmail}: ${code} (valid 15 min)`);
-      }
       // Account exists but email never arrived — client can resend.
       return res.status(201).json({
         message: 'Account created but verification email could not be sent. Please resend the code.',
@@ -197,7 +243,7 @@ exports.registerPatient = async (req, res) => {
 exports.registerAdmin = async (req, res) => {
   const { name, email, password } = req.body;
   if (!name || !email || !password) return res.status(400).json({ error: 'Missing required field.' });
-  const normalizedEmail = String(email).trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(email);
 
   try {
     const found = await pool.query('SELECT id FROM users WHERE email=$1', [normalizedEmail]);
@@ -221,7 +267,7 @@ exports.registerAdmin = async (req, res) => {
 exports.registerDoctor = async (req, res) => {
   const { name, email, password, specialty, phone, bio } = req.body;
   if (!name || !email || !password) return res.status(400).json({ error: 'Missing required field.' });
-  const normalizedEmail = String(email).trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(email);
 
   const client = await pool.connect();
   try {
@@ -276,13 +322,15 @@ exports.registerDoctor = async (req, res) => {
 exports.verifyEmail = async (req, res) => {
   const { email, code } = req.body;
   if (!email || !code) return res.status(400).json({ error: 'Missing field.' });
-  const normalizedEmail = String(email).trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(email);
   const trimmedCode = String(code).trim();
   try {
     const q = await pool.query(
-      `SELECT id, verification_code, email_verified,
-              (verification_code_expires_at IS NOT NULL AND verification_code_expires_at > NOW()) AS code_valid
-         FROM users WHERE email=$1`,
+      `UPDATE users
+          SET verification_attempts = COALESCE(verification_attempts, 0) + 1
+        WHERE email = $1
+        RETURNING id, verification_code, email_verified, verification_attempts,
+                  (verification_code_expires_at IS NOT NULL AND verification_code_expires_at > NOW()) AS code_valid`,
       [normalizedEmail]
     );
     if (!q.rows.length) return res.status(400).json({ error: 'Invalid code.' });
@@ -291,11 +339,24 @@ exports.verifyEmail = async (req, res) => {
     // Expiry is evaluated by Postgres. `verification_code_expires_at` is a
     // TIMESTAMP (no time zone); parsing it in Node would silently shift the
     // value by the process timezone offset and reject fresh codes.
-    if (!user.verification_code || user.verification_code !== trimmedCode || !user.code_valid) {
+    const expectedHash = hashOtp(normalizedEmail, 'verify', trimmedCode);
+    const attempts = Number(user.verification_attempts || 0);
+    if (
+      attempts > MAX_OTP_ATTEMPTS ||
+      !user.verification_code ||
+      !user.code_valid ||
+      !timingSafeHexEqual(user.verification_code, expectedHash)
+    ) {
+      if (attempts >= MAX_OTP_ATTEMPTS) {
+        await pool.query(
+          `UPDATE users SET verification_code=NULL, verification_code_expires_at=NULL, verification_attempts=0 WHERE id=$1`,
+          [user.id]
+        );
+      }
       return res.status(400).json({ error: 'Invalid or expired code.' });
     }
     await pool.query(
-      `UPDATE users SET email_verified=TRUE, verification_code=NULL, verification_code_expires_at=NULL WHERE id=$1`,
+      `UPDATE users SET email_verified=TRUE, verification_code=NULL, verification_code_expires_at=NULL, verification_attempts=0 WHERE id=$1`,
       [user.id]
     );
     res.json({ message: 'Email verified. Please log in.' });
@@ -309,16 +370,17 @@ exports.verifyEmail = async (req, res) => {
 exports.resendVerification = async (req, res) => {
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'Missing field.' });
-  const normalizedEmail = String(email).trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(email);
   try {
     const q = await pool.query(`SELECT id, email_verified FROM users WHERE email=$1`, [normalizedEmail]);
     if (!q.rows.length) return res.status(400).json({ error: 'Account not found. Please register.' });
     const user = q.rows[0];
     if (user.email_verified) return res.json({ message: 'Email already verified. Please log in.' });
     const code = generateCode();
+    const codeHash = hashOtp(normalizedEmail, 'verify', code);
     await pool.query(
-      `UPDATE users SET verification_code=$1, verification_code_expires_at=NOW() + INTERVAL '15 minutes' WHERE id=$2`,
-      [code, user.id]
+      `UPDATE users SET verification_code=$1, verification_code_expires_at=NOW() + INTERVAL '15 minutes', verification_attempts=0 WHERE id=$2`,
+      [codeHash, user.id]
     );
     try {
       const tpl = verificationEmail(code);
@@ -334,7 +396,6 @@ exports.resendVerification = async (req, res) => {
       if (process.env.NODE_ENV === 'production') {
         return res.status(500).json({ error: 'Could not send verification email, please try again.' });
       }
-      console.log(`[dev] verification code for ${normalizedEmail}: ${code} (valid 15 min)`);
     }
     res.json({ message: 'Verification code resent to your email.' });
   } catch (e) {
@@ -348,7 +409,7 @@ exports.login = async (req, res) => {
   const { email, password } = req.body;
   if (!email || !password) return res.status(400).json({ error: 'Missing field.' });
 
-  const normalizedEmail = String(email).trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(email);
 
   try {
     const q = await pool.query(`SELECT * FROM users WHERE email=$1`, [normalizedEmail]);
@@ -374,7 +435,7 @@ exports.login = async (req, res) => {
 exports.forgotPassword = async (req, res) => {
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'Missing field.' });
-  const normalizedEmail = String(email).trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(email);
 
   try {
     // Generic response either way to avoid account-enumeration.
@@ -387,9 +448,10 @@ exports.forgotPassword = async (req, res) => {
     // Persist the code BEFORE sending mail so a crash between the two
     // cannot leave an emailed-but-unknown code.
     const code = generateCode();
+    const codeHash = hashOtp(normalizedEmail, 'reset', code);
     await pool.query(
-      `UPDATE users SET reset_code=$1, reset_code_expires_at=NOW() + INTERVAL '15 minutes' WHERE id=$2`,
-      [code, user.id]
+      `UPDATE users SET reset_code=$1, reset_code_expires_at=NOW() + INTERVAL '15 minutes', reset_attempts=0 WHERE id=$2`,
+      [codeHash, user.id]
     );
     try {
       const tpl = passwordResetEmail(code);
@@ -405,14 +467,11 @@ exports.forgotPassword = async (req, res) => {
       if (process.env.NODE_ENV === 'production') {
         // Prod: do not leave a code the user never received.
         await pool.query(
-          `UPDATE users SET reset_code=NULL, reset_code_expires_at=NULL WHERE id=$1`,
+          `UPDATE users SET reset_code=NULL, reset_code_expires_at=NULL, reset_attempts=0 WHERE id=$1`,
           [user.id]
         );
         return res.status(500).json({ error: 'Could not send reset email, please try again.' });
       }
-      // Dev: local networks often block outbound SMTP. Keep the stored code so
-      // testing can continue, and print it to the backend console (dev only).
-      console.log(`[dev] password-reset code for ${normalizedEmail}: ${code} (valid 15 min)`);
     }
     res.json(genericMsg);
   } catch (e) {
@@ -426,21 +485,36 @@ exports.resetPassword = async (req, res) => {
   const { email, code, newPassword } = req.body;
   if (!email || !code || !newPassword) return res.status(400).json({ error: 'Missing field.' });
   if (String(newPassword).length < 8) return res.status(400).json({ error: 'New password must be at least 8 characters.' });
-  const normalizedEmail = String(email).trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(email);
 
   try {
     // M1: no email_verified gate — reset works for any existing account.
     const q = await pool.query(
-      `SELECT id, reset_code,
-              (reset_code_expires_at IS NOT NULL AND reset_code_expires_at > NOW()) AS code_valid
-         FROM users WHERE email=$1`,
+      `UPDATE users
+          SET reset_attempts = COALESCE(reset_attempts, 0) + 1
+        WHERE email = $1
+        RETURNING id, reset_code, reset_attempts,
+                  (reset_code_expires_at IS NOT NULL AND reset_code_expires_at > NOW()) AS code_valid`,
       [normalizedEmail]
     );
     if (!q.rows.length) return res.status(400).json({ error: 'Invalid code.' });
     const user = q.rows[0];
     // Evaluate expiry in Postgres: reset_code_expires_at is TIMESTAMP without
     // time zone, so JS Date parsing depends on the Node process timezone.
-    if (user.reset_code !== code || !user.code_valid) {
+    const expectedHash = hashOtp(normalizedEmail, 'reset', String(code).trim());
+    const attempts = Number(user.reset_attempts || 0);
+    if (
+      attempts > MAX_OTP_ATTEMPTS ||
+      !user.reset_code ||
+      !user.code_valid ||
+      !timingSafeHexEqual(user.reset_code, expectedHash)
+    ) {
+      if (attempts >= MAX_OTP_ATTEMPTS) {
+        await pool.query(
+          `UPDATE users SET reset_code=NULL, reset_code_expires_at=NULL, reset_attempts=0 WHERE id=$1`,
+          [user.id]
+        );
+      }
       return res.status(400).json({ error: 'Invalid or expired code.' });
     }
     const hashed = await hashPassword(newPassword);
@@ -452,7 +526,7 @@ exports.resetPassword = async (req, res) => {
     try {
       await pool.query(
         `UPDATE users
-         SET password=$1, reset_code=NULL, reset_code_expires_at=NULL, password_changed_at=NOW()
+         SET password=$1, reset_code=NULL, reset_code_expires_at=NULL, reset_attempts=0, password_changed_at=NOW()
          WHERE id=$2`,
         [hashed, user.id]
       );
@@ -460,7 +534,7 @@ exports.resetPassword = async (req, res) => {
       if (!e || e.code !== '42703') throw e;
       // Older DB without password_changed_at: refresh revocation still applies.
       await pool.query(
-        `UPDATE users SET password=$1, reset_code=NULL, reset_code_expires_at=NULL WHERE id=$2`,
+        `UPDATE users SET password=$1, reset_code=NULL, reset_code_expires_at=NULL, reset_attempts=0 WHERE id=$2`,
         [hashed, user.id]
       );
     }
@@ -477,7 +551,7 @@ exports.resetPassword = async (req, res) => {
 // and returns the user row { id, name, email, role }. Callers issue a session
 // (access + refresh) via issueSession(). Throws with .status for HTTP mapping.
 async function findOrCreatePatientFromGooglePayload(googlePayload) {
-  const normalizedEmail = String(googlePayload.email || '').trim().toLowerCase();
+  const normalizedEmail = normalizeCanonicalEmail(googlePayload.email || '');
   if (!normalizedEmail) {
     const err = new Error('Email not found in Google token.');
     err.status = 400;
@@ -500,12 +574,25 @@ async function findOrCreatePatientFromGooglePayload(googlePayload) {
     }
 
     if (!user.email_verified) {
+      const rotatedSecret = generateSecureToken(24);
+      const rotatedHash = await hashPassword(rotatedSecret);
+      const googleName = String(googlePayload.name || googlePayload.given_name || '').trim();
       await pool.query(
         `UPDATE users
-         SET email_verified=TRUE, verification_code=NULL, verification_code_expires_at=NULL
-         WHERE id=$1`,
-        [user.id]
+            SET email_verified = TRUE,
+                password = $1,
+                password_changed_at = NOW(),
+                name = COALESCE(NULLIF($2, ''), name),
+                verification_code = NULL,
+                verification_code_expires_at = NULL,
+                verification_attempts = 0,
+                reset_code = NULL,
+                reset_code_expires_at = NULL,
+                reset_attempts = 0
+          WHERE id = $3`,
+        [rotatedHash, googleName, user.id]
       );
+      await revokeAllUserRefreshTokens(user.id);
     }
 
     const patientExists = (await pool.query('SELECT 1 FROM patients WHERE user_id=$1', [user.id])).rowCount > 0;
@@ -630,19 +717,22 @@ function b64urlEncode(obj) {
 function b64urlDecode(str) {
   return JSON.parse(Buffer.from(String(str), 'base64url').toString('utf8'));
 }
-function createOAuthState(returnTo) {
+function createOAuthState(returnTo, bindNonce, clientNonce = '') {
   if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET is not configured');
+  const bindHash = crypto.createHash('sha256').update(String(bindNonce || '')).digest('hex');
   const payload = b64urlEncode({
     r: returnTo,
+    b: bindHash,
+    ...(clientNonce ? { cn: clientNonce } : {}),
     n: crypto.randomBytes(16).toString('hex'),
     iat: Date.now(),
   });
   const sig = crypto.createHmac('sha256', process.env.JWT_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
-function consumeOAuthState(state) {
+function consumeOAuthState(state, bindNonce) {
   try {
-    if (!state || typeof state !== 'string' || !process.env.JWT_SECRET) return null;
+    if (!state || typeof state !== 'string' || !bindNonce || !process.env.JWT_SECRET) return null;
     const [payload, sig] = state.split('.');
     if (!payload || !sig) return null;
     const expected = crypto.createHmac('sha256', process.env.JWT_SECRET).update(payload).digest('base64url');
@@ -650,10 +740,17 @@ function consumeOAuthState(state) {
     const b = Buffer.from(expected);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
     const data = b64urlDecode(payload);
-    if (!data || typeof data.r !== 'string') return null;
+    if (!data || typeof data.r !== 'string' || typeof data.b !== 'string') return null;
+    const expectedBind = crypto.createHash('sha256').update(String(bindNonce)).digest('hex');
+    const ba = Buffer.from(data.b, 'hex');
+    const bb = Buffer.from(expectedBind, 'hex');
+    if (ba.length !== bb.length || !crypto.timingSafeEqual(ba, bb)) return null;
     if (Date.now() - Number(data.iat || 0) > 10 * 60 * 1000) return null;
     if (!isAllowedMobileRedirect(data.r)) return null;
-    return data.r;
+    return {
+      returnTo: data.r,
+      clientNonce: typeof data.cn === 'string' ? data.cn : '',
+    };
   } catch {
     return null;
   }
@@ -669,6 +766,7 @@ async function exchangeCodeForTokens({ code, clientId, clientSecret, redirectUri
   });
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
+    signal: AbortSignal.timeout(10_000),
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
   });
@@ -680,9 +778,16 @@ async function exchangeCodeForTokens({ code, clientId, clientSecret, redirectUri
   return data;
 }
 
-function redirectWithError(res, returnTo, message) {
-  const sep = returnTo.includes('?') ? '&' : '?';
-  return res.redirect(`${returnTo}${sep}error=${encodeURIComponent(message)}`);
+function oauthReturnSeparator(returnTo) {
+  if (/^https?:\/\//i.test(returnTo)) return '#';
+  return returnTo.includes('?') ? '&' : '?';
+}
+
+function redirectWithError(res, returnTo, message, clientNonce = '') {
+  const sep = oauthReturnSeparator(returnTo);
+  const params = new URLSearchParams({ error: message });
+  if (clientNonce) params.set('client_nonce', clientNonce);
+  return res.redirect(`${returnTo}${sep}${params.toString()}`);
 }
 
 // GET /auth/google/start?redirect=<mobile-deep-link>
@@ -691,6 +796,8 @@ exports.startGoogleOAuth = async (req, res) => {
   const { clientId, clientSecret, redirectUri, defaultReturnTo } = getGoogleOAuthConfig();
   const requested = typeof req.query.redirect === 'string' ? req.query.redirect : '';
   const returnTo = isAllowedMobileRedirect(requested) ? requested : defaultReturnTo;
+  const clientNonce =
+    typeof req.query.client_nonce === 'string' ? req.query.client_nonce.trim().slice(0, 128) : '';
 
   if (!clientId || !clientSecret || !redirectUri) {
     return res.status(500).json({
@@ -698,12 +805,22 @@ exports.startGoogleOAuth = async (req, res) => {
     });
   }
 
+  const bindNonce = crypto.randomBytes(16).toString('hex');
   let state;
   try {
-    state = createOAuthState(returnTo);
+    state = createOAuthState(returnTo, bindNonce, clientNonce);
   } catch (e) {
     return res.status(500).json({ error: e instanceof Error ? e.message : 'OAuth state failed.' });
   }
+
+  res.cookie('oauth_state_bind', bindNonce, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    maxAge: 10 * 60 * 1000,
+    path: '/auth/google',
+  });
+
   const params = new URLSearchParams({
     client_id: clientId,
     redirect_uri: redirectUri,
@@ -718,14 +835,24 @@ exports.startGoogleOAuth = async (req, res) => {
 
 // GET /auth/google/callback?code=...&state=...
 exports.googleOAuthCallback = async (req, res) => {
-  const { clientId, clientSecret, redirectUri, defaultReturnTo } = getGoogleOAuthConfig();
+  const { clientId, clientSecret, redirectUri } = getGoogleOAuthConfig();
   const { code, state, error } = req.query;
+  const bindNonce = parseCookies(req).oauth_state_bind || '';
+  res.clearCookie('oauth_state_bind', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/auth/google',
+  });
 
-  // State is single-use; fall back to the default scheme when unknown.
-  const returnTo = (typeof state === 'string' && consumeOAuthState(state)) || defaultReturnTo;
+  const stateData = typeof state === 'string' ? consumeOAuthState(state, bindNonce) : null;
+  if (!stateData) {
+    return res.status(400).json({ error: 'Invalid or expired OAuth state.' });
+  }
+  const { returnTo, clientNonce } = stateData;
 
-  if (error) return redirectWithError(res, returnTo, String(error));
-  if (!code || typeof code !== 'string') return redirectWithError(res, returnTo, 'Google login was cancelled.');
+  if (error) return redirectWithError(res, returnTo, String(error), clientNonce);
+  if (!code || typeof code !== 'string') return redirectWithError(res, returnTo, 'Google login was cancelled.', clientNonce);
   if (!clientId || !clientSecret || !redirectUri) {
     return res.status(500).json({ error: 'Google OAuth is not configured on the backend.' });
   }
@@ -743,12 +870,13 @@ exports.googleOAuthCallback = async (req, res) => {
       email: session.user.email,
       role: session.user.role,
       refresh: session.refreshToken,
+      ...(clientNonce ? { client_nonce: clientNonce } : {}),
     });
-    const sep = returnTo.includes('?') ? '&' : '?';
+    const sep = oauthReturnSeparator(returnTo);
     return res.redirect(`${returnTo}${sep}${params.toString()}`);
   } catch (e) {
     console.error('googleOAuthCallback:', e && e.message);
-    return redirectWithError(res, returnTo, (e instanceof Error ? e.message : 'Google login failed.'));
+    return redirectWithError(res, returnTo, (e instanceof Error ? e.message : 'Google login failed.'), clientNonce);
   }
 };
 
@@ -806,13 +934,16 @@ exports.logout = async (req, res) => {
       }
       await denylistAccessToken(access);
     }
-    if (actorUserId && pushToken && typeof pushToken === 'string' && pushToken.trim()) {
+    const canonicalPush = pushToken ? canonicalizePushToken(pushToken) : '';
+    if (actorUserId && canonicalPush) {
       await pool.query(
         `UPDATE patient_push_tokens
             SET is_active = FALSE, updated_at = NOW()
           WHERE user_id = $1 AND token = $2 AND is_active IS TRUE`,
-        [actorUserId, pushToken.trim()],
-      ).catch(() => {});
+        [actorUserId, canonicalPush],
+      ).catch((err) => {
+        console.error('logout push token cleanup failed:', err.message);
+      });
     }
   } catch (e) {
     console.error('logout:', e && e.message);
@@ -830,4 +961,134 @@ exports.logoutAll = async (req, res) => {
     console.error('logoutAll:', e && e.message);
   }
   return res.json({ message: 'Logged out everywhere.' });
+};
+
+// --------- VERIFIED EMAIL CHANGE (2-STEP) ----------
+exports.requestEmailChange = async (req, res) => {
+  const { currentPassword, newEmail } = req.body || {};
+  if (!currentPassword || !newEmail) {
+    return res.status(400).json({ error: 'Current password and new email are required.' });
+  }
+  const normalizedNewEmail = normalizeCanonicalEmail(newEmail);
+  if (!normalizedNewEmail) {
+    return res.status(400).json({ error: 'Invalid email address.' });
+  }
+  try {
+    const uq = await pool.query('SELECT id, email, password FROM users WHERE id = $1', [req.user.id]);
+    if (!uq.rows.length) return res.status(404).json({ error: 'User not found.' });
+    const user = uq.rows[0];
+    if (!user.password) {
+      return res.status(400).json({ error: 'Password login is not configured for this account.' });
+    }
+    const ok = await checkPassword(currentPassword, user.password);
+    if (!ok) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+    if (normalizedNewEmail === normalizeCanonicalEmail(user.email)) {
+      return res.status(400).json({ error: 'New email must be different from your current email.' });
+    }
+    const dup = await pool.query('SELECT id FROM users WHERE email = $1 AND id <> $2', [normalizedNewEmail, user.id]);
+    if (dup.rows.length) {
+      return res.status(400).json({ error: 'Email already in use.' });
+    }
+
+    const code = generateCode();
+    const codeHash = hashOtp(normalizedNewEmail, 'email-change', code);
+    await pool.query(
+      `UPDATE users
+          SET pending_email = $1,
+              pending_email_code = $2,
+              pending_email_expires_at = NOW() + INTERVAL '15 minutes',
+              pending_email_attempts = 0
+        WHERE id = $3`,
+      [normalizedNewEmail, codeHash, user.id]
+    );
+    try {
+      const tpl = verificationEmail(code);
+      await sendMail({
+        to: normalizedNewEmail,
+        from: process.env.FROM_EMAIL,
+        subject: 'Confirm your new email address',
+        text: tpl.text,
+        html: tpl.html,
+      });
+    } catch (mailErr) {
+      console.error('requestEmailChange mailer failure:', mailErr.message);
+      if (process.env.NODE_ENV === 'production') {
+        await pool.query(
+          `UPDATE users SET pending_email=NULL, pending_email_code=NULL, pending_email_expires_at=NULL, pending_email_attempts=0 WHERE id=$1`,
+          [user.id]
+        );
+        return res.status(500).json({ error: 'Could not send verification email, please try again.' });
+      }
+    }
+    return res.json({ message: 'Verification code sent to your new email address.' });
+  } catch (e) {
+    console.error('requestEmailChange error:', e);
+    return res.status(500).json({ error: 'Could not request email change.' });
+  }
+};
+
+exports.confirmEmailChange = async (req, res) => {
+  const { code } = req.body || {};
+  if (!code) return res.status(400).json({ error: 'Verification code is required.' });
+  const trimmedCode = String(code).trim();
+  try {
+    const q = await pool.query(
+      `UPDATE users
+          SET pending_email_attempts = COALESCE(pending_email_attempts, 0) + 1
+        WHERE id = $1
+        RETURNING id, pending_email, pending_email_code, pending_email_attempts,
+                  (pending_email_expires_at IS NOT NULL AND pending_email_expires_at > NOW()) AS code_valid`,
+      [req.user.id]
+    );
+    if (!q.rows.length) return res.status(404).json({ error: 'User not found.' });
+    const row = q.rows[0];
+    const pendingEmail = normalizeCanonicalEmail(row.pending_email || '');
+    const attempts = Number(row.pending_email_attempts || 0);
+    const expectedHash = pendingEmail ? hashOtp(pendingEmail, 'email-change', trimmedCode) : '';
+    if (
+      !pendingEmail ||
+      attempts > MAX_OTP_ATTEMPTS ||
+      !row.pending_email_code ||
+      !row.code_valid ||
+      !timingSafeHexEqual(row.pending_email_code, expectedHash)
+    ) {
+      if (attempts >= MAX_OTP_ATTEMPTS) {
+        await pool.query(
+          `UPDATE users SET pending_email=NULL, pending_email_code=NULL, pending_email_expires_at=NULL, pending_email_attempts=0 WHERE id=$1`,
+          [req.user.id]
+        );
+      }
+      return res.status(400).json({ error: 'Invalid or expired code.' });
+    }
+
+    const dup = await pool.query('SELECT id FROM users WHERE email = $1 AND id <> $2', [pendingEmail, req.user.id]);
+    if (dup.rows.length) {
+      return res.status(400).json({ error: 'Email already in use.' });
+    }
+
+    await pool.query(
+      `UPDATE users
+          SET email = $1,
+              email_verified = TRUE,
+              pending_email = NULL,
+              pending_email_code = NULL,
+              pending_email_expires_at = NULL,
+              pending_email_attempts = 0,
+              password_changed_at = NOW()
+        WHERE id = $2`,
+      [pendingEmail, req.user.id]
+    );
+    await revokeAllUserRefreshTokens(req.user.id);
+    const access = bearerFrom(req);
+    if (access) await denylistAccessToken(access);
+    return res.json({ message: 'Email updated. Please log in again.', email: pendingEmail });
+  } catch (e) {
+    if (e && e.code === '23505') {
+      return res.status(400).json({ error: 'Email already in use.' });
+    }
+    console.error('confirmEmailChange error:', e);
+    return res.status(500).json({ error: 'Could not confirm email change.' });
+  }
 };

@@ -238,21 +238,24 @@ function PatientHomeScreenContent({
   const [avatarFailed, setAvatarFailed] = useState(false);
 
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (opts?: { preserveMessages?: boolean }) => {
     setLoading(true);
-    setErrorText('');
-    setInfoText('');
+    if (!opts?.preserveMessages) {
+      setErrorText('');
+      setInfoText('');
+    }
     setIsOffline(false);
     try {
       const [apps, docs, me, rx, bills] = await Promise.allSettled([
         apiGet(`/appointments/my?limit=${BATCH_SIZE}&offset=0`),
         apiGet('/appointments/catalog/doctors'),
-        apiGet('/patients/me?reveal=contact'),
+        apiGet('/patients/me'),
         apiGet(`/prescriptions/my?limit=${BATCH_SIZE}&offset=0`),
         apiGet(`/billing/my?limit=${BATCH_SIZE}&offset=0`),
       ]);
 
-      const offlineHits = [apps, docs, me, rx, bills].filter(
+      const settled = [apps, docs, me, rx, bills];
+      const offlineHits = settled.filter(
         (r) => r.status === 'rejected' && isNetworkError(r.reason),
       ).length;
       if (offlineHits >= 3) {
@@ -261,23 +264,16 @@ function PatientHomeScreenContent({
         return;
       }
 
-      const appsData = apps.status === 'fulfilled' && Array.isArray(apps.value) ? apps.value : [];
-      const docsData = docs.status === 'fulfilled' && Array.isArray(docs.value) ? docs.value : [];
+      if (apps.status === 'fulfilled' && Array.isArray(apps.value)) {
+        setAppointments(apps.value);
+        setHasMoreAppts(apps.value.length === BATCH_SIZE);
+      }
+      if (docs.status === 'fulfilled' && Array.isArray(docs.value)) {
+        setDoctors(docs.value);
+      }
       const meData = me.status === 'fulfilled' ? me.value : null;
-      const rxData = rx.status === 'fulfilled' && Array.isArray(rx.value) ? rx.value : [];
-      const billsData =
-        bills.status === 'fulfilled' && Array.isArray(bills.value) ? bills.value : [];
-
-      setAppointments(appsData);
-      setHasMoreAppts(appsData.length === BATCH_SIZE);
-      setDoctors(docsData);
-      setProfile(meData || null);
-      setPrescriptions(rxData);
-      setHasMoreRx(rxData.length === BATCH_SIZE);
-      setInvoices(billsData);
-      setHasMoreInvoices(billsData.length === BATCH_SIZE);
-
       if (meData) {
+        setProfile(meData);
         setProfileDraft({
           name: meData.name || '',
           email: meData.email || '',
@@ -286,12 +282,24 @@ function PatientHomeScreenContent({
           address: meData.address || '',
           mobile: meData.mobile || '',
           photo_url: meData.photo_url || '',
-          aadhar_number: meData.aadhar_number || '',
+          aadhar_number: '',
           height_cm: meData.height_cm ? String(meData.height_cm) : '',
           weight_kg: meData.weight_kg ? String(meData.weight_kg) : '',
           bp: meData.bp || '',
           spo2: meData.spo2 ? String(meData.spo2) : '',
         });
+      }
+      if (rx.status === 'fulfilled' && Array.isArray(rx.value)) {
+        setPrescriptions(rx.value);
+        setHasMoreRx(rx.value.length === BATCH_SIZE);
+      }
+      if (bills.status === 'fulfilled' && Array.isArray(bills.value)) {
+        setInvoices(bills.value);
+        setHasMoreInvoices(bills.value.length === BATCH_SIZE);
+      }
+      const anyFailed = settled.some((r) => r.status === 'rejected');
+      if (anyFailed && !opts?.preserveMessages) {
+        setErrorText('Some records could not be refreshed. Pull to retry.');
       }
     } catch (error) {
       if (isNetworkError(error)) {
@@ -506,7 +514,11 @@ function PatientHomeScreenContent({
   // manual refresh, and merge into loaded batches without wiping history.
   useEffect(() => {
     const id = setInterval(async () => {
-      if (AppState.currentState !== 'active') return;
+      const isForeground =
+        Platform.OS === 'web'
+          ? typeof document !== 'undefined' && document.visibilityState === 'visible'
+          : AppState.currentState === 'active';
+      if (!isForeground) return;
       try {
         const apps = await apiGet(`/appointments/my?limit=${BATCH_SIZE}&offset=0`);
         if (Array.isArray(apps)) setAppointments((prev) => mergeById(prev, apps, true));
@@ -707,12 +719,15 @@ function PatientHomeScreenContent({
         notes,
       });
 
+      setShowBookModal(false);
+      setReasonInput('');
+      setSymptomsInput('');
+      setPriorityInput('normal');
+      setTab('home');
+      await loadAll({ preserveMessages: true });
       setInfoText(
         'Request submitted — the clinic will confirm shortly. Watch Home for your visit status.',
       );
-      setShowBookModal(false);
-      setTab('home');
-      await loadAll();
     } catch (error) {
       setErrorText(
         error instanceof Error
@@ -805,22 +820,25 @@ function PatientHomeScreenContent({
         }
       }
 
+      const remotePhotoUrl = /^https:\/\//i.test(profileDraft.photo_url.trim())
+        ? profileDraft.photo_url.trim()
+        : undefined;
+
       await apiPut('/patients/me', {
         name: profileDraft.name.trim() || undefined,
-        email: profileDraft.email.trim() || undefined,
         age: profileDraft.age.trim() ? Number(profileDraft.age) : undefined,
         sex: profileDraft.sex.trim() || undefined,
         address: profileDraft.address.trim() || undefined,
         mobile: mobile || undefined,
-        photo_url: profileDraft.photo_url.trim() || undefined,
+        photo_url: remotePhotoUrl,
         aadhar_number: aadhaar || undefined,
         height_cm: profileDraft.height_cm.trim() ? Number(profileDraft.height_cm) : undefined,
         weight_kg: profileDraft.weight_kg.trim() ? Number(profileDraft.weight_kg) : undefined,
         bp: profileDraft.bp.trim() || undefined,
         spo2: profileDraft.spo2.trim() ? Number(profileDraft.spo2) : undefined,
       });
+      await loadAll({ preserveMessages: true });
       setInfoText('Profile updated successfully.');
-      await loadAll();
     } catch (error) {
       setErrorText(
         error instanceof Error
@@ -1591,11 +1609,12 @@ function PatientHomeScreenContent({
                 keyboardType="phone-pad"
               />
               <Text style={s.maskedLine}>
-                Aadhaar on file: {maskAadhaar(profile?.aadhar_number || profileDraft.aadhar_number)}
+                Aadhaar on file: {maskAadhaar(profile?.aadhar_number || '')}
               </Text>
               <FormField
-                label="Aadhaar (12 digits)"
+                label="Update Aadhaar (12 digits, leave blank to keep current)"
                 value={profileDraft.aadhar_number}
+                placeholder={maskAadhaar(profile?.aadhar_number || '')}
                 onChangeText={(v) =>
                   updateDraft(setProfileDraft, 'aadhar_number', v.replace(/\D/g, '').slice(0, 12))
                 }

@@ -22,3 +22,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local env and pid files
+.env
+.env.*
+!.env.example
+pid.txt

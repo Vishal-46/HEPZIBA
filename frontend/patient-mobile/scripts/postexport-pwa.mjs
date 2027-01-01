@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 const root = process.cwd();
 const distDir = path.join(root, 'dist');
@@ -35,6 +36,14 @@ fs.writeFileSync(
   path.join(distDir, 'pwa-assets.json'),
   JSON.stringify({ assets: pwaAssets }, null, 2),
 );
+
+const buildHash = crypto.createHash('sha256').update(JSON.stringify(pwaAssets)).digest('hex').slice(0, 12);
+const swDistPath = path.join(distDir, 'sw.js');
+if (fs.existsSync(swDistPath)) {
+  const swSource = fs.readFileSync(swDistPath, 'utf8')
+    .replace(/const CACHE_NAME = '[^']+';/, `const CACHE_NAME = 'hepziba-shell-${buildHash}';`);
+  fs.writeFileSync(swDistPath, swSource, 'utf8');
+}
 
 let html = fs.readFileSync(indexPath, 'utf8');
 

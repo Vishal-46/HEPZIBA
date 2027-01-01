@@ -5,6 +5,8 @@ const {
   allowedFromStatuses,
   canonicalStatusSql,
 } = require('../utils/appointmentStatus');
+const { normalizeCanonicalEmail } = require('../utils/email');
+const { parsePgIntId } = require('../utils/validation');
 
 // GET /doctors/me - View doctor profile
 exports.getMe = async (req, res) => {
@@ -30,31 +32,21 @@ exports.updateMe = async (req, res) => {
   if (name !== undefined && name !== null && !cleanName) {
     return res.status(400).json({ error: 'Name cannot be empty.' });
   }
-  const cleanEmail = email !== undefined && email !== null ? String(email).trim().toLowerCase() : '';
-  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-    return res.status(400).json({ error: 'Invalid email address.' });
+  const cleanEmail = email !== undefined && email !== null && String(email).trim() !== ''
+    ? normalizeCanonicalEmail(email)
+    : '';
+  if (cleanEmail && cleanEmail !== normalizeCanonicalEmail(req.user.email)) {
+    return res.status(400).json({
+      error: 'Email changes require password confirmation and verification via /auth/request-email-change.',
+    });
   }
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    if (cleanEmail) {
-      const dup = await client.query(
-        'SELECT id FROM users WHERE LOWER(email)=LOWER($1) AND id<>$2',
-        [cleanEmail, req.user.id]
-      );
-      if (dup.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'Email already in use.' });
-      }
-    }
-
     if (cleanName) {
       await client.query('UPDATE users SET name=$1, updated_at=NOW() WHERE id=$2', [cleanName, req.user.id]);
-    }
-    if (cleanEmail) {
-      await client.query('UPDATE users SET email=$1, updated_at=NOW() WHERE id=$2', [cleanEmail, req.user.id]);
     }
     if (specialty !== undefined || phone !== undefined || bio !== undefined) {
       const exists = (await client.query('SELECT 1 FROM doctors WHERE user_id=$1', [req.user.id])).rowCount > 0;
@@ -95,6 +87,8 @@ exports.updateMe = async (req, res) => {
 
 // GET /doctors/appointments/:id - View specific appointment (if assigned)
 exports.getAppointment = async (req, res) => {
+  const appointmentId = parsePgIntId(req.params.id);
+  if (!appointmentId) return res.status(400).json({ error: 'Invalid appointment ID' });
   try {
     const docQ = await pool.query('SELECT id FROM doctors WHERE user_id=$1', [req.user.id]);
     if (!docQ.rows.length) return res.status(400).json({ error: 'Doctor profile not found' });
@@ -104,7 +98,7 @@ exports.getAppointment = async (req, res) => {
         LEFT JOIN patients p ON a.patient_id = p.id
         LEFT JOIN users u ON p.user_id = u.id
         WHERE a.doctor_id=$1 AND a.id=$2`,
-      [doctor_id, req.params.id]
+      [doctor_id, appointmentId]
     );
     if (!appQ.rows.length) return res.status(404).json({ error: 'Appointment not found or not assigned' });
     res.json(appQ.rows[0]);

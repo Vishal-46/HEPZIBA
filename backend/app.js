@@ -1,11 +1,18 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 
 const app = express();
 
 // Trust Vercel / Render proxies (correct protocol + IPs behind load balancers).
 app.set('trust proxy', 1);
+
+app.use((req, res, next) => {
+  req.id = req.headers['x-request-id'] || crypto.randomUUID();
+  res.setHeader('X-Request-Id', req.id);
+  next();
+});
 
 // Low-risk default headers for a JSON API. crossOriginResourcePolicy is
 // disabled so a separately-hosted frontend (allowed via CORS below) can
@@ -47,7 +54,7 @@ const DB_INDEPENDENT_PATHS = new Set(['/health', '/', '/privacy', '/terms']);
 app.use(async (req, res, next) => {
   if (DB_INDEPENDENT_PATHS.has(req.path)) return next();
   try {
-    await db.ready;
+    await db.ensureReady();
     return next();
   } catch (err) {
     console.error('[app] database not ready:', err.message);
@@ -75,13 +82,35 @@ app.use('/inventory', require('./inventory/inventoryRoutes'));
 app.get('/health', (req, res) => res.json({ status: 'ok' }));
 app.get('/health/db', async (_req, res) => {
   try {
-    await db.ready;
+    await db.ensureReady();
     await db.query('SELECT 1');
     return res.json({ status: 'ok', db: 'up' });
   } catch (err) {
     console.error('[health/db] check failed:', err.message);
     return res.status(503).json({ status: 'error', db: 'down' });
   }
+});
+
+// Authenticated internal cron tick for durable appointment reminders on serverless deployments
+app.post('/internal/reminders/tick', async (req, res) => {
+  const expected = (process.env.CRON_SECRET || '').trim();
+  const auth = req.headers.authorization || '';
+  const provided = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (
+    !expected ||
+    provided.length !== expected.length ||
+    !crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected))
+  ) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const { remindersEnabled, processDueReminders } = require('./utils/reminders');
+  const { pruneExpiredTokens } = require('./auth/sessionTokens');
+  await pruneExpiredTokens().catch((err) => {
+    console.error('[cron] token prune failed:', err.message);
+  });
+  if (!remindersEnabled()) return res.json({ status: 'disabled', sent: 0, failed: 0 });
+  const summary = await processDueReminders({ max: 100 });
+  return res.json({ status: 'ok', ...summary });
 });
 
 // Diagnostic push-inspection tool. Admin-only: it reads patient/appointment
@@ -154,8 +183,10 @@ const debugPushHandler = async (req, res) => {
     return res.status(500).json({ error: 'Debug lookup failed.' });
   }
 };
-app.get('/debug-push', roleAuth('admin'), debugPushHandler);
-app.get('/debug-push/:appointmentId', roleAuth('admin'), debugPushHandler);
+if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_DEBUG_ENDPOINTS === '1') {
+  app.get('/debug-push', roleAuth('admin'), debugPushHandler);
+  app.get('/debug-push/:appointmentId', roleAuth('admin'), debugPushHandler);
+}
 
 // Public legal pages (also satisfy Google OAuth publishing, which requires
 // an app homepage, privacy policy and terms on an authorized domain).

@@ -23,6 +23,7 @@ test('production rejects Expo Go, localhost and LAN redirects', () => {
 test('operator allow-list works in production', () => {
   const options = { nodeEnv: 'production', allowlist: 'https://app.hepziba.com/, exp://trusted' };
   assert.equal(isAllowedMobileRedirect('https://app.hepziba.com/auth', options), true);
+  assert.equal(isAllowedMobileRedirect('https://app.hepziba.com.evil.com/auth', options), false);
   assert.equal(isAllowedMobileRedirect('exp://trusted/--/auth', options), true);
   assert.equal(isAllowedMobileRedirect('https://evil.example/auth', options), false);
 });

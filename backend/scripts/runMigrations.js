@@ -3,9 +3,18 @@ const fs = require('fs');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const { Pool } = require('pg');
 
+const connectionString = process.env.DATABASE_URL || '';
+const isLocalhost = /localhost|127\.0\.0\.1/.test(connectionString);
+const sslConfig = isLocalhost
+  ? undefined
+  : {
+      rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== '0',
+      ...(process.env.DB_SSL_CA ? { ca: process.env.DB_SSL_CA.replace(/\\n/g, '\n') } : {}),
+    };
+
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
+  connectionString,
+  ...(sslConfig ? { ssl: sslConfig } : {}),
 });
 
 async function main() {
@@ -57,13 +66,32 @@ async function main() {
       console.log('002_fix_doctors_and_constraints.sql applied successfully.');
     }
 
-    // 5. 005_session_tokens.sql
-    console.log('\n--- Step 5: Applying 005_session_tokens.sql ---');
-    const sql005Path = path.join(__dirname, '..', 'sql', '005_session_tokens.sql');
-    if (fs.existsSync(sql005Path)) {
-      const sql005 = fs.readFileSync(sql005Path, 'utf8');
-      await client.query(sql005);
-      console.log('005_session_tokens.sql applied successfully.');
+    // 5. Remaining migrations (004..012, excluding 003 example)
+    const migrationFiles = [
+      '004_repair_clinic_columns.sql',
+      '005_session_tokens.sql',
+      '006_clinic_settings.sql',
+      '007_inventory_mrp_expiry.sql',
+      '008_billing_fee_push.sql',
+      '009_consistency_hardening.sql',
+      '010_policy_batch.sql',
+      '011_performance_indexes.sql',
+      '012_security_hardening.sql',
+    ];
+    for (const file of migrationFiles) {
+      const sqlPath = path.join(__dirname, '..', 'sql', file);
+      if (!fs.existsSync(sqlPath)) continue;
+      console.log(`\n--- Applying ${file} ---`);
+      const sql = fs.readFileSync(sqlPath, 'utf8');
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query('COMMIT');
+        console.log(`${file} applied successfully.`);
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
     }
 
     // 6. Prove idempotency by re-running 002
@@ -74,55 +102,63 @@ async function main() {
       console.log('002 re-run succeeded idempotently.');
     }
 
-    // 7. Seed initial admin & doctor if missing
+    // 7. Optional initial admin & doctor seeding (requires explicit env vars)
     console.log('\n--- Step 7: Checking / Seeding Initial Admin & Doctor ---');
     const { hashPassword } = require('../utils/crypto');
-    const adminPasswordHash = await hashPassword('Admin@12345');
-    const doctorPasswordHash = await hashPassword('Doctor@12345');
+    const seedAdminPassword = (process.env.SEED_ADMIN_PASSWORD || '').trim();
+    const seedDoctorPassword = (process.env.SEED_DOCTOR_PASSWORD || '').trim();
 
-    // Admin user
-    const adminRes = await client.query("SELECT id, email FROM users WHERE role='admin' LIMIT 1");
-    if (!adminRes.rows.length) {
+    if (seedAdminPassword) {
+      const adminPasswordHash = await hashPassword(seedAdminPassword);
+      const adminRes = await client.query("SELECT id, email FROM users WHERE role='admin' LIMIT 1");
+      if (!adminRes.rows.length) {
+        await client.query(
+          `INSERT INTO users (name, email, password, role, email_verified, active)
+           VALUES ('Clinic Admin', 'admin@hepzibaclinic.com', $1, 'admin', TRUE, TRUE)
+           ON CONFLICT (email) DO NOTHING`,
+          [adminPasswordHash]
+        );
+        console.log('Seeded initial admin: admin@hepzibaclinic.com');
+      } else {
+        console.log('Admin account already exists:', adminRes.rows[0].email);
+      }
+    } else {
+      console.log('Skipping admin seed (SEED_ADMIN_PASSWORD not set).');
+    }
+
+    if (seedDoctorPassword) {
+      const doctorPasswordHash = await hashPassword(seedDoctorPassword);
+      const docRes = await client.query("SELECT id, email FROM users WHERE role='doctor' LIMIT 1");
+      let doctorUserId;
+      if (!docRes.rows.length) {
+        const docUserQ = await client.query(
+          `INSERT INTO users (name, email, password, role, email_verified, active)
+           VALUES ('Dr. T. Joseph Pratheeban', 'doctor@hepzibaclinic.com', $1, 'doctor', TRUE, TRUE)
+           ON CONFLICT (email) DO UPDATE SET name=EXCLUDED.name
+           RETURNING id`,
+          [doctorPasswordHash]
+        );
+        doctorUserId = docUserQ.rows[0].id;
+        console.log('Seeded doctor user: doctor@hepzibaclinic.com');
+      } else {
+        doctorUserId = docRes.rows[0].id;
+        console.log('Doctor account already exists:', docRes.rows[0].email);
+      }
+
+      // Ensure doctor profile in doctors table
       await client.query(
-        `INSERT INTO users (name, email, password, role, email_verified, active)
-         VALUES ('Clinic Admin', 'admin@hepzibaclinic.com', $1, 'admin', TRUE, TRUE)
-         ON CONFLICT (email) DO NOTHING`,
-        [adminPasswordHash]
+        `INSERT INTO doctors (user_id, specialty, phone, bio)
+         VALUES ($1, 'Pulmonologist & Bronchoscopist', '9500907968', 'DCH, MD (Respiratory Medicine)')
+         ON CONFLICT (user_id) DO UPDATE SET
+           specialty = EXCLUDED.specialty,
+           phone = EXCLUDED.phone,
+           bio = EXCLUDED.bio`,
+        [doctorUserId]
       );
-      console.log('Seeded initial admin: admin@hepzibaclinic.com (Password: Admin@12345)');
+      console.log('Doctor profile in doctors table verified.');
     } else {
-      console.log('Admin account already exists:', adminRes.rows[0].email);
+      console.log('Skipping doctor seed (SEED_DOCTOR_PASSWORD not set).');
     }
-
-    // Doctor user & profile
-    const docRes = await client.query("SELECT id, email FROM users WHERE role='doctor' LIMIT 1");
-    let doctorUserId;
-    if (!docRes.rows.length) {
-      const docUserQ = await client.query(
-        `INSERT INTO users (name, email, password, role, email_verified, active)
-         VALUES ('Dr. T. Joseph Pratheeban', 'doctor@hepzibaclinic.com', $1, 'doctor', TRUE, TRUE)
-         ON CONFLICT (email) DO UPDATE SET name=EXCLUDED.name
-         RETURNING id`,
-        [doctorPasswordHash]
-      );
-      doctorUserId = docUserQ.rows[0].id;
-      console.log('Seeded doctor user: doctor@hepzibaclinic.com (Password: Doctor@12345)');
-    } else {
-      doctorUserId = docRes.rows[0].id;
-      console.log('Doctor account already exists:', docRes.rows[0].email);
-    }
-
-    // Ensure doctor profile in doctors table
-    await client.query(
-      `INSERT INTO doctors (user_id, specialty, phone, bio)
-       VALUES ($1, 'Pulmonologist & Bronchoscopist', '9500907968', 'DCH, MD (Respiratory Medicine)')
-       ON CONFLICT (user_id) DO UPDATE SET
-         specialty = EXCLUDED.specialty,
-         phone = EXCLUDED.phone,
-         bio = EXCLUDED.bio`,
-      [doctorUserId]
-    );
-    console.log('Doctor profile in doctors table verified.');
 
     // 8. Final audit
     console.log('\n--- Step 8: Final Verification & Schema Audit ---');

@@ -21,6 +21,7 @@ export function printInvoice(
     .map((item, idx) => {
       const exp = item.expiry_date ? formatDateOnly(item.expiry_date) : '—';
       const mrp = Number(item.mrp || 0).toFixed(2);
+      const qty = Math.max(1, Math.trunc(Number(item.quantity) || 1));
       const total = Number(item.total || 0).toFixed(2);
       return `<tr>
         <td style="text-align:center;">${idx + 1}</td>
@@ -28,12 +29,15 @@ export function printInvoice(
         <td style="text-align:center;">${escapeHtml(exp)}</td>
         <td style="text-align:center;">${escapeHtml(item.unit || 'pcs')}</td>
         <td style="text-align:right;">₹${mrp}</td>
-        <td style="text-align:center;">${item.quantity || 1}</td>
+        <td style="text-align:center;">${qty}</td>
         <td style="text-align:right;"><strong>₹${total}</strong></td>
       </tr>`;
     })
     .join('');
 
+  const invoiceId = Math.trunc(Number(invoice.id) || 0);
+  const patientAge = invoice.patient_age ? Math.trunc(Number(invoice.patient_age) || 0) : 0;
+  const apptId = invoice.appointment_id ? Math.trunc(Number(invoice.appointment_id) || 0) : 0;
   const grandTotal = Number(invoice.total_amount || 0).toFixed(2);
   const win = window.open('', '_blank', 'width=850,height=950');
 
@@ -41,7 +45,8 @@ export function printInvoice(
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Invoice #${invoice.id} — ${escapeHtml(clinic)}</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+  <title>Invoice #${invoiceId} — ${escapeHtml(clinic)}</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; padding: 36px; color: #1c242b; line-height: 1.4; }
     .header { border-bottom: 2px solid #0056b3; padding-bottom: 16px; margin-bottom: 20px; }
@@ -89,15 +94,15 @@ export function printInvoice(
     <div class="meta-col">
       <p><strong>Patient Name:</strong> ${escapeHtml(invoice.patient_name || 'Walk-in Patient')}</p>
       <p><strong>Patient ID:</strong> ${escapeHtml(invoice.patient_code || String(invoice.patient_id))}</p>
-      <p><strong>Age / Sex:</strong> ${invoice.patient_age ? `${invoice.patient_age} yrs` : '—'} / ${escapeHtml(invoice.patient_sex || '—')}</p>
+      <p><strong>Age / Sex:</strong> ${patientAge ? `${patientAge} yrs` : '—'} / ${escapeHtml(invoice.patient_sex || '—')}</p>
       ${invoice.patient_mobile ? `<p><strong>Mobile:</strong> ${escapeHtml(invoice.patient_mobile)}</p>` : ''}
       ${invoice.patient_aadhar ? `<p><strong>Aadhaar:</strong> ${escapeHtml(maskAadhaar(invoice.patient_aadhar))}</p>` : ''}
     </div>
     <div class="meta-col" style="text-align: right;">
-      <p><strong>Invoice #:</strong> ${invoice.id}</p>
+      <p><strong>Invoice #:</strong> ${invoiceId}</p>
       <p><strong>Date:</strong> ${escapeHtml(formatDate(invoice.invoice_date || new Date().toISOString()))}</p>
       <p><strong>Prescribing Doctor:</strong> ${escapeHtml(doctor)}</p>
-      ${invoice.appointment_id ? `<p><strong>Appointment #:</strong> ${invoice.appointment_id}</p>` : ''}
+      ${apptId ? `<p><strong>Appointment #:</strong> ${apptId}</p>` : ''}
     </div>
   </div>
 
@@ -137,7 +142,7 @@ export function printInvoice(
   </div>
 
   <div class="btn-container">
-    <button class="print-btn" onclick="window.print()">Print / Save PDF</button>
+    <button class="print-btn" type="button">Print / Save PDF</button>
   </div>
 </body>
 </html>`;
@@ -146,15 +151,18 @@ export function printInvoice(
     window.print();
     return;
   }
+  win.opener = null;
   win.document.write(html);
   win.document.close();
+  win.document.querySelector('.print-btn')?.addEventListener('click', () => win.print());
   win.focus();
 }
 
-function escapeHtml(value: string): string {
-  return value
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }

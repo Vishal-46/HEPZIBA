@@ -22,11 +22,12 @@ export default function FormField({
     <View style={s.wrap}>
       <Text style={s.label}>{label}</Text>
       <TextInput
+        accessibilityLabel={label}
         value={value}
         onChangeText={onChangeText}
         keyboardType={keyboardType ?? 'default'}
         placeholder={placeholder}
-        placeholderTextColor={COLOR.accent}
+        placeholderTextColor="#5A6577"
         multiline={multiline}
         numberOfLines={multiline ? 4 : 1}
         style={[s.input, multiline && s.inputMultiline]}

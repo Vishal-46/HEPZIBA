@@ -32,14 +32,13 @@ export function RequireRole({
   if (!restored) return <p className="muted shell">Restoring session…</p>;
   if (!session) return <Navigate to="/login" replace state={{ from: location.pathname }} />;
   if (session.user.role !== role) {
-    return (
-      <div className="shell">
-        <p className="errorText" role="alert">
-          This area requires a {role} account. Signed in as {session.user.role}.
-        </p>
-        <Navigate to={session.user.role === 'admin' ? '/admin' : '/doctor'} replace />
-      </div>
-    );
+    const target =
+      session.user.role === 'admin'
+        ? '/admin'
+        : session.user.role === 'doctor'
+          ? '/doctor'
+          : '/login';
+    return <Navigate to={target} replace />;
   }
   void location;
   return <>{children}</>;

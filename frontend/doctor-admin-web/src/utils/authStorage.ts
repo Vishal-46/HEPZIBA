@@ -20,9 +20,13 @@ export function loadSession(): Session | null {
 export function saveSession(session: Session): void {
   localStorage.setItem(TOKEN_KEY, session.token);
   localStorage.setItem(USER_KEY, JSON.stringify(session.user));
-  if (session.refreshToken) localStorage.setItem(REFRESH_KEY, session.refreshToken);
-  // Keep legacy `token` key in sync for any older code paths.
-  localStorage.setItem('token', session.token);
+  if (session.refreshToken) {
+    localStorage.setItem(REFRESH_KEY, session.refreshToken);
+  } else {
+    localStorage.removeItem(REFRESH_KEY);
+  }
+  localStorage.removeItem('token');
+  localStorage.removeItem('user');
 }
 
 export function clearSession(): void {

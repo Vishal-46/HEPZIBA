@@ -11,6 +11,23 @@ function parsePagination(req, defaultLimit = 20, maxLimit = 100) {
   return { limit, offset };
 }
 
+let hasDoctorFeePromise = null;
+function checkHasDoctorFee(client) {
+  if (!hasDoctorFeePromise) {
+    hasDoctorFeePromise = client
+      .query(
+        `SELECT 1 FROM information_schema.columns
+         WHERE table_name='invoices' AND column_name='doctor_fee'`
+      )
+      .then((r) => r.rowCount > 0)
+      .catch((err) => {
+        hasDoctorFeePromise = null;
+        throw err;
+      });
+  }
+  return hasDoctorFeePromise;
+}
+
 exports.createInvoice = async (req, res) => {
   const { patient_id, patient_code, appointment_id, doctor_name, doctor_fee, items } = req.body;
 
@@ -131,11 +148,7 @@ exports.createInvoice = async (req, res) => {
     // `doctor_fee` is added by migration 008. Fall back to the legacy invoice
     // shape when that migration has not been applied yet, so billing keeps
     // working during a rolling deploy.
-    const feeColQ = await client.query(
-      `SELECT 1 FROM information_schema.columns
-       WHERE table_name='invoices' AND column_name='doctor_fee'`
-    );
-    const hasDoctorFee = feeColQ.rowCount > 0;
+    const hasDoctorFee = await checkHasDoctorFee(client);
     const invoiceQ = hasDoctorFee
       ? await client.query(
         `INSERT INTO invoices (patient_id, appointment_id, doctor_name, doctor_fee, total_amount)
@@ -151,50 +164,56 @@ exports.createInvoice = async (req, res) => {
       );
     const invoice = invoiceQ.rows[0];
 
-    for (const item of cleanItems) {
-      await client.query(
-        `INSERT INTO invoice_items (invoice_id, medicine_name, expiry_date, unit, mrp, quantity, total)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [
-          invoice.id,
-          item.medicine_name,
-          item.expiry_date,
-          item.unit,
-          item.mrp,
-          item.quantity,
-          item.total,
-        ]
-      );
-    }
+    await client.query(
+      `INSERT INTO invoice_items (invoice_id, medicine_name, expiry_date, unit, mrp, quantity, total)
+       SELECT $1, * FROM UNNEST($2::text[], $3::date[], $4::text[], $5::numeric[], $6::int[], $7::numeric[])`,
+      [
+        invoice.id,
+        cleanItems.map((i) => i.medicine_name),
+        cleanItems.map((i) => i.expiry_date),
+        cleanItems.map((i) => i.unit),
+        cleanItems.map((i) => i.mrp),
+        cleanItems.map((i) => i.quantity),
+        cleanItems.map((i) => i.total),
+      ]
+    );
 
     // Real-time stock: dispensing on an invoice consumes inventory.
-    // Matches by medicine name (case-insensitive); untracked charges
-    // (e.g. consultation fee) are left alone. Insufficient stock aborts
-    // the whole invoice so shelves never go negative silently.
+    // Aggregate by medicine name and lock/update in deterministic id order
+    // so concurrent multi-item invoices cannot deadlock.
+    const qtyByName = new Map();
     for (const item of cleanItems) {
-      const invQ = await client.query(
-        'SELECT id FROM inventory_items WHERE LOWER(name) = LOWER($1) ORDER BY id LIMIT 1',
-        [item.medicine_name]
+      const key = item.medicine_name.toLowerCase();
+      qtyByName.set(key, { name: item.medicine_name, qty: (qtyByName.get(key)?.qty || 0) + item.quantity });
+    }
+    if (qtyByName.size > 0) {
+      const invLookup = await client.query(
+        `SELECT id, LOWER(btrim(name)) AS key, name, stock
+           FROM inventory_items
+          WHERE LOWER(btrim(name)) = ANY($1::text[])
+          ORDER BY id ASC`,
+        [Array.from(qtyByName.keys())]
       );
-      if (!invQ.rows.length) continue;
-      const invId = invQ.rows[0].id;
-      // Atomic check-and-decrement: a separate read-then-write let two
-      // concurrent invoices both pass a stale stock check and drive the shelf
-      // negative. The `stock >= $1` guard makes the deduction all-or-nothing.
-      const dec = await client.query(
-        `UPDATE inventory_items
-            SET stock = stock - $1, updated_at = NOW()
-          WHERE id = $2 AND stock >= $1
-          RETURNING stock`,
-        [item.quantity, invId]
-      );
-      if (!dec.rows.length) {
-        const cur = await client.query('SELECT stock FROM inventory_items WHERE id=$1', [invId]);
-        const have = cur.rows.length ? cur.rows[0].stock : 0;
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: `Insufficient stock for ${item.medicine_name} — have ${have}, need ${item.quantity}. Restock first.`,
-        });
+      const seenKeys = new Set();
+      for (const row of invLookup.rows) {
+        if (seenKeys.has(row.key)) continue;
+        seenKeys.add(row.key);
+        const reqQty = qtyByName.get(row.key).qty;
+        const dec = await client.query(
+          `UPDATE inventory_items
+              SET stock = stock - $1, updated_at = NOW()
+            WHERE id = $2 AND stock >= $1
+            RETURNING stock`,
+          [reqQty, row.id]
+        );
+        if (!dec.rows.length) {
+          const cur = await client.query('SELECT stock FROM inventory_items WHERE id=$1', [row.id]);
+          const have = cur.rows.length ? cur.rows[0].stock : 0;
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: `Insufficient stock for ${row.name} — have ${have}, need ${reqQty}. Restock first.`,
+          });
+        }
       }
     }
 

@@ -22,6 +22,31 @@ function isExpoPushToken(token) {
   );
 }
 
+const ALLOWED_PUSH_HOSTS = [
+  'fcm.googleapis.com',
+  'updates.push.services.mozilla.com',
+  'web.push.apple.com',
+];
+const ALLOWED_PUSH_SUFFIXES = [
+  '.push.services.mozilla.com',
+  '.notify.windows.com',
+  '.push.apple.com',
+];
+
+function isAllowedPushEndpoint(endpoint) {
+  try {
+    const u = new URL(endpoint);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return (
+      ALLOWED_PUSH_HOSTS.includes(host) ||
+      ALLOWED_PUSH_SUFFIXES.some((suffix) => host.endsWith(suffix))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function parseWebPushSubscription(token) {
   let obj = token;
   if (typeof token === 'string') {
@@ -37,7 +62,7 @@ function parseWebPushSubscription(token) {
   const endpoint = typeof obj.endpoint === 'string' ? obj.endpoint.trim() : '';
   const p256dh = obj.keys && typeof obj.keys.p256dh === 'string' ? obj.keys.p256dh.trim() : '';
   const auth = obj.keys && typeof obj.keys.auth === 'string' ? obj.keys.auth.trim() : '';
-  if (!/^https:\/\/.+/.test(endpoint) || !p256dh || !auth) return null;
+  if (!isAllowedPushEndpoint(endpoint) || !p256dh || !auth) return null;
   return { endpoint, keys: { p256dh, auth } };
 }
 
@@ -171,6 +196,7 @@ async function sendPush(tokens, title, body, data = {}) {
     try {
       const res = await fetch('https://exp.host/--/api/v2/push/send', {
         method: 'POST',
+        signal: AbortSignal.timeout(10_000),
         headers: {
           'Accept': 'application/json',
           'Accept-Encoding': 'gzip, deflate',
@@ -218,6 +244,7 @@ async function sendPush(tokens, title, body, data = {}) {
         webSubs.map(async ({ raw, sub }) => {
           try {
             await webpush.sendNotification(sub, webPayload, {
+              timeout: 10_000,
               vapidDetails: {
                 subject: vapid.subject,
                 publicKey: vapid.publicKey,
