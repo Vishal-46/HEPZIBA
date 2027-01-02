@@ -203,6 +203,7 @@ function PatientHomeScreenContent({
   const [isStandalonePwa, setIsStandalonePwa] = useState(false);
   const [isIosSafariBrowser, setIsIosSafariBrowser] = useState(false);
   const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
+  const [notifBannerDismissed, setNotifBannerDismissed] = useState(false);
 
   const [showBookModal, setShowBookModal] = useState(false);
   const [selectedDoctorId, setSelectedDoctorId] = useState<number | null>(null);
@@ -911,7 +912,7 @@ function PatientHomeScreenContent({
         </View>
       )}
 
-      {Platform.OS === 'web' && !isStandalonePwa && !installBannerDismissed && (
+      {tab === 'home' && Platform.OS === 'web' && !isStandalonePwa && !installBannerDismissed && (
         <View style={s.installBanner}>
           <Ionicons name="download-outline" size={20} color="#0f4c81" />
           <View style={s.notifWarningWrap}>
@@ -927,56 +928,57 @@ function PatientHomeScreenContent({
                 ? 'Add to your home screen for one-tap access and visit alerts.'
                 : isIosSafariBrowser
                   ? 'Tap Share (box with arrow) → Add to Home Screen.'
-                  : 'Open your browser menu and look for Install or Add to Home Screen. Availability varies by browser.'}
+                  : 'Open your browser menu and look for Install or Add to Home Screen.'}
             </Text>
           </View>
-          {deferredInstallPrompt ? (
-            <Button
-              mode="contained"
-              compact
-              buttonColor="#0f4c81"
-              onPress={async () => {
-                try {
-                  await deferredInstallPrompt.prompt();
-                  const choice = await deferredInstallPrompt.userChoice;
-                  onPwaInstallPromptConsumed?.();
-                  if (choice?.outcome === 'accepted') {
-                    setIsStandalonePwa(true);
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {deferredInstallPrompt ? (
+              <Button
+                mode="contained"
+                compact
+                buttonColor="#0f4c81"
+                onPress={async () => {
+                  try {
+                    await deferredInstallPrompt.prompt();
+                    const choice = await deferredInstallPrompt.userChoice;
+                    onPwaInstallPromptConsumed?.();
+                    if (choice?.outcome === 'accepted') {
+                      setIsStandalonePwa(true);
+                    }
+                  } catch (error) {
+                    setErrorText(error instanceof Error ? error.message : 'Could not start installation.');
                   }
-                } catch (error) {
-                  setErrorText(error instanceof Error ? error.message : 'Could not start installation.');
-                }
-              }}
-              labelStyle={{ fontSize: 11, color: '#ffffff' }}
-            >
-              Install
-            </Button>
-          ) : (
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              {onOpenPwaInstallGuide && (
+                }}
+                labelStyle={{ fontSize: 11, color: '#ffffff' }}
+              >
+                Install
+              </Button>
+            ) : (
+              onOpenPwaInstallGuide && (
                 <Button
-                  mode="text"
+                  mode="outlined"
                   compact
+                  style={{ borderColor: '#0f4c81' }}
                   onPress={onOpenPwaInstallGuide}
                   labelStyle={{ fontSize: 11, color: '#0f4c81', fontWeight: '700' }}
                 >
                   How to
                 </Button>
-              )}
-              <Button
-                mode="text"
-                compact
-                onPress={() => setInstallBannerDismissed(true)}
-                labelStyle={{ fontSize: 11, color: '#64748b' }}
-              >
-                Dismiss
-              </Button>
-            </View>
-          )}
+              )
+            )}
+            <Pressable
+              onPress={() => setInstallBannerDismissed(true)}
+              accessibilityLabel="Close install banner"
+              hitSlop={HIT_SLOP}
+              style={{ padding: 4 }}
+            >
+              <Ionicons name="close" size={18} color="#64748b" />
+            </Pressable>
+          </View>
         </View>
       )}
 
-      {!pushStatus.granted && pushStatus.checked && (
+      {tab === 'home' && !pushStatus.granted && pushStatus.checked && !notifBannerDismissed && (
         <View style={s.notifWarningBanner}>
           <Ionicons name="notifications-off-outline" size={20} color="#b45309" />
           <Pressable
@@ -1026,6 +1028,14 @@ function PatientHomeScreenContent({
           >
             {Platform.OS === 'web' ? 'Enable' : 'Refresh'}
           </Button>
+          <Pressable
+            onPress={() => setNotifBannerDismissed(true)}
+            accessibilityLabel="Close notification banner"
+            hitSlop={HIT_SLOP}
+            style={{ padding: 4 }}
+          >
+            <Ionicons name="close" size={18} color="#b45309" />
+          </Pressable>
         </View>
       )}
 
