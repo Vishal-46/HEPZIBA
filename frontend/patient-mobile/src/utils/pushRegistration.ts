@@ -170,10 +170,25 @@ async function registerWebPushToken(): Promise<PushRegistrationResult> {
 
   let subscription = await reg.pushManager.getSubscription();
   if (!subscription) {
-    subscription = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(publicKey) as unknown as BufferSource,
-    });
+    try {
+      subscription = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey) as unknown as BufferSource,
+      });
+    } catch (subErr: any) {
+      const rawMsg = String(subErr?.message || '');
+      const isBrave = Boolean((navigator as any).brave);
+      return {
+        success: false,
+        token: null,
+        permissionStatus: perm,
+        errorMessage: isBrave
+          ? 'In Brave, enable Settings → Privacy and security → "Use Google services for push messaging", then tap Enable.'
+          : /push service error/i.test(rawMsg)
+            ? 'Browser push service is unavailable (check browser push settings or network/VPN) and try again.'
+            : rawMsg || 'Could not subscribe to browser push notifications.',
+      };
+    }
   } else {
     try {
       const existingKey = subscription.options?.applicationServerKey;
