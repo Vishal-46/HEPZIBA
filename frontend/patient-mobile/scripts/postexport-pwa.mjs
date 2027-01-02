@@ -68,19 +68,9 @@ for (const tag of pwaHeadTags) {
   }
 }
 
-const earlyInstallScript = `<script>
-  window.__hepzibaDeferredInstallPrompt = null;
-  window.addEventListener('beforeinstallprompt', function (e) {
-    e.preventDefault();
-    window.__hepzibaDeferredInstallPrompt = e;
-    window.dispatchEvent(new CustomEvent('hepziba:beforeinstallprompt'));
-  });
-  window.addEventListener('appinstalled', function () {
-    window.__hepzibaDeferredInstallPrompt = null;
-  });
-</script>`;
+const earlyInstallScript = '<script src="/pwa-install-hook.js"></script>';
 
-if (!html.includes('__hepzibaDeferredInstallPrompt')) {
+if (!html.includes('pwa-install-hook.js')) {
   html = html.replace('</head>', `  ${earlyInstallScript}\n</head>`);
 }
 
