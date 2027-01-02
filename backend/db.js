@@ -29,11 +29,16 @@ const isLocalhost = /localhost|127\.0\.0\.1/.test(connectionString);
 // Startup verification below still enforces the invariant.
 const utcOptionsDisabled = process.env.DB_DISABLE_UTC_OPTIONS === '1';
 
+const hasCustomCa = Boolean(process.env.DB_SSL_CA && process.env.DB_SSL_CA.trim());
+const rejectUnauthorized = hasCustomCa
+  ? process.env.DB_SSL_REJECT_UNAUTHORIZED !== '0'
+  : process.env.DB_SSL_REJECT_UNAUTHORIZED === '1';
+
 const sslConfig = isLocalhost
   ? undefined
   : {
-      rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== '0',
-      ...(process.env.DB_SSL_CA ? { ca: process.env.DB_SSL_CA.replace(/\\n/g, '\n') } : {}),
+      rejectUnauthorized,
+      ...(hasCustomCa ? { ca: process.env.DB_SSL_CA.replace(/\\n/g, '\n') } : {}),
     };
 
 const pool = new Pool({
